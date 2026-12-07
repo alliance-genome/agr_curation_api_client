@@ -1068,7 +1068,7 @@ class DatabaseMethods:
         """Search curation database references by AGRKB CURIE, cross reference, or short citation.
 
         This targets the curation database schema:
-        informationcontententity -> reference plus reference_crossreference.
+        reference plus reference_crossreference.
         For richer title metadata, use search_literature_references() against a
         literature database connection.
         """
@@ -1082,9 +1082,9 @@ class DatabaseMethods:
             query_like_upper = f"%{query_upper}%"
 
             exact_filter = """
-                ice.curie = :query
-                OR ice.curie = :query_upper
-                OR UPPER(ice.curie) = :query_upper
+                r.curie = :query
+                OR r.curie = :query_upper
+                OR UPPER(r.curie) = :query_upper
                 OR cr.referencedcurie = :query
                 OR cr.referencedcurie = :query_upper
                 OR UPPER(cr.referencedcurie) = :query_upper
@@ -1094,28 +1094,27 @@ class DatabaseMethods:
                 OR UPPER(r.shortcitation) = :query_upper
             """
             fuzzy_filter = """
-                UPPER(ice.curie) LIKE :query_like_upper
+                UPPER(r.curie) LIKE :query_like_upper
                 OR UPPER(cr.referencedcurie) LIKE :query_like_upper
                 OR UPPER(cr.displayname) LIKE :query_like_upper
                 OR UPPER(r.shortcitation) LIKE :query_like_upper
             """
             match_filter = exact_filter if exact_match else fuzzy_filter
-            visibility_filter = "AND ice.internal = false"
+            visibility_filter = "AND r.internal = false"
             if not include_obsolete:
-                visibility_filter += " AND ice.obsolete = false"
+                visibility_filter += " AND r.obsolete = false"
 
             sql_query = text(f"""
             SELECT
-                ice.id,
-                ice.curie,
+                r.id,
+                r.curie,
                 r.shortcitation,
-                ice.obsolete,
+                r.obsolete,
                 ARRAY_AGG(DISTINCT COALESCE(cr.referencedcurie, cr.displayname))
                     FILTER (WHERE COALESCE(cr.referencedcurie, cr.displayname) IS NOT NULL) AS cross_references
             FROM
-                informationcontententity ice
-                JOIN reference r ON r.id = ice.id
-                LEFT JOIN reference_crossreference rc ON rc.reference_id = ice.id
+                reference r
+                LEFT JOIN reference_crossreference rc ON rc.reference_id = r.id
                 LEFT JOIN crossreference cr ON cr.id = rc.crossreferences_id
                     AND cr.internal = false
                     AND cr.obsolete = false
@@ -1123,15 +1122,15 @@ class DatabaseMethods:
                 ({match_filter})
                 {visibility_filter}
             GROUP BY
-                ice.id, ice.curie, r.shortcitation, ice.obsolete
+                r.id, r.curie, r.shortcitation, r.obsolete
             ORDER BY
                 CASE
-                    WHEN UPPER(ice.curie) = :query_upper THEN 0
+                    WHEN UPPER(r.curie) = :query_upper THEN 0
                     WHEN BOOL_OR(UPPER(cr.referencedcurie) = :query_upper) THEN 1
                     WHEN UPPER(r.shortcitation) = :query_upper THEN 2
                     ELSE 3
                 END,
-                ice.id DESC
+                r.id DESC
             LIMIT :limit
             """)
 
@@ -3809,7 +3808,7 @@ class DatabaseMethods:
             JOIN biologicalentity be ON be.id = gda.diseaseannotationsubject_id
             JOIN ontologyterm disease_ot ON disease_ot.id = da.diseaseannotationobject_id
             LEFT JOIN vocabularyterm relation_vt ON relation_vt.id = da.relation_id
-            LEFT JOIN informationcontententity ref ON ref.id = da.evidenceitem_id
+            LEFT JOIN reference ref ON ref.id = da.evidenceitem_id
             LEFT JOIN organization org ON org.id = da.dataprovider_id
             LEFT JOIN vocabularyterm sex_vt ON sex_vt.id = da.geneticsex_id
             LEFT JOIN vocabularyterm anntype_vt ON anntype_vt.id = da.annotationtype_id
@@ -4048,7 +4047,7 @@ class DatabaseMethods:
             FROM diseaseannotation da
             JOIN ontologyterm disease_ot ON disease_ot.id = da.diseaseannotationobject_id
             LEFT JOIN vocabularyterm relation_vt ON relation_vt.id = da.relation_id
-            LEFT JOIN informationcontententity ref ON ref.id = da.evidenceitem_id
+            LEFT JOIN reference ref ON ref.id = da.evidenceitem_id
             LEFT JOIN organization org ON org.id = da.dataprovider_id
             WHERE da.obsolete = false
               AND da.internal = false
@@ -4153,7 +4152,7 @@ class DatabaseMethods:
         JOIN ontologyterm disease_ot ON disease_ot.id = da.diseaseannotationobject_id
         JOIN ontologyterm taxon ON taxon.id = be.taxon_id
         LEFT JOIN vocabularyterm relation_vt ON relation_vt.id = da.relation_id
-        LEFT JOIN informationcontententity ref ON ref.id = da.evidenceitem_id
+        LEFT JOIN reference ref ON ref.id = da.evidenceitem_id
         LEFT JOIN organization org ON org.id = da.dataprovider_id
         LEFT JOIN vocabularyterm sex_vt ON sex_vt.id = da.geneticsex_id
         LEFT JOIN vocabularyterm anntype_vt ON anntype_vt.id = da.annotationtype_id
@@ -4217,7 +4216,7 @@ class DatabaseMethods:
         JOIN ontologyterm disease_ot ON disease_ot.id = da.diseaseannotationobject_id
         JOIN ontologyterm taxon ON taxon.id = be.taxon_id
         LEFT JOIN vocabularyterm relation_vt ON relation_vt.id = da.relation_id
-        LEFT JOIN informationcontententity ref ON ref.id = da.evidenceitem_id
+        LEFT JOIN reference ref ON ref.id = da.evidenceitem_id
         LEFT JOIN organization org ON org.id = da.dataprovider_id
         LEFT JOIN vocabularyterm sex_vt ON sex_vt.id = da.geneticsex_id
         LEFT JOIN vocabularyterm anntype_vt ON anntype_vt.id = da.annotationtype_id
@@ -4280,7 +4279,7 @@ class DatabaseMethods:
         JOIN ontologyterm disease_ot ON disease_ot.id = da.diseaseannotationobject_id
         JOIN ontologyterm taxon ON taxon.id = be.taxon_id
         LEFT JOIN vocabularyterm relation_vt ON relation_vt.id = da.relation_id
-        LEFT JOIN informationcontententity ref ON ref.id = da.evidenceitem_id
+        LEFT JOIN reference ref ON ref.id = da.evidenceitem_id
         LEFT JOIN organization org ON org.id = da.dataprovider_id
         LEFT JOIN vocabularyterm sex_vt ON sex_vt.id = da.geneticsex_id
         LEFT JOIN vocabularyterm anntype_vt ON anntype_vt.id = da.annotationtype_id
