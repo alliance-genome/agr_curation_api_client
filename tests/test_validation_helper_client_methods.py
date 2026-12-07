@@ -160,3 +160,57 @@ def test_allele_identifier_methods_delegate_to_database_methods():
             },
         ),
     ]
+
+
+class _CapturingSession:
+    def __init__(self):
+        self.executed_sql = []
+        self.closed = False
+
+    def execute(self, statement, params=None):
+        self.executed_sql.append(str(statement))
+
+        class _EmptyResult:
+            @staticmethod
+            def fetchall():
+                return []
+
+        return _EmptyResult()
+
+    def close(self):
+        self.closed = True
+
+
+def test_reference_and_disease_annotation_queries_use_reference_table():
+    from agr_curation_api.db_methods import DatabaseMethods
+
+    db = object.__new__(DatabaseMethods)
+    sessions = []
+
+    def _create_session():
+        session = _CapturingSession()
+        sessions.append(session)
+        return session
+
+    db._create_session = _create_session
+
+    assert db.search_references("PMID:31285256", exact_match=True, limit=5) == []
+    assert db.get_disease_annotations_by_gene("WB:WBGene00004271") == []
+    assert db.get_disease_annotations_by_disease("DOID:9970", limit=5) == []
+
+    builder_queries = [
+        str(db._build_gene_disease_query(limit=5)[0]),
+        str(db._build_allele_disease_query(limit=5)[0]),
+        str(db._build_agm_disease_query(limit=5)[0]),
+    ]
+    executed_queries = [sql for session in sessions for sql in session.executed_sql]
+    all_queries = executed_queries + builder_queries
+
+    assert len(all_queries) == 6
+    for sql in all_queries:
+        sql_lower = sql.lower()
+        assert "informationcontententity" not in sql_lower
+        assert "reference" in sql_lower
+    assert "from\n                reference r" in executed_queries[0].lower()
+    for sql in executed_queries[1:] + builder_queries:
+        assert "left join reference ref on ref.id = da.evidenceitem_id" in sql.lower()
