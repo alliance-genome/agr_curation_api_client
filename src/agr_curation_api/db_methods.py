@@ -2123,8 +2123,11 @@ class DatabaseMethods:
         """
         exclude_clause = "AND be.primaryexternalid NOT IN :exclude_curies" if exclude_curies else ""
         order_columns = self._ENTITY_SEARCH_ORDERS[order_by]
+        # Only the contains tier materializes its matching names: on the exact and prefix tiers, a short
+        # autocomplete prefix would materialize every matching name of every taxon before the joins and LIMIT
+        materialized = "MATERIALIZED " if match_type == "contains" else ""
         sql_query = text(f"""
-            WITH matching_slots AS MATERIALIZED (
+            WITH matching_slots AS {materialized}(
                 SELECT sa.{entity_id_field} AS entity_id, sa.displaytext, sa.obsolete
                 FROM slotannotation sa
                 WHERE sa.slotannotationtype IN :annotation_types

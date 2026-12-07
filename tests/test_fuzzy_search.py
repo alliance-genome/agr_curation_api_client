@@ -461,6 +461,21 @@ class TestEntitySearch(unittest.TestCase):
             self.assertIn("ORDER BY UPPER(b.displaytext), b.displaytext, b.primaryexternalid", sql_text)
 
     @patch("agr_curation_api.db_methods.DatabaseMethods._create_session")
+    def test_only_the_contains_tier_materializes_matching_names(self, mock_session_factory):
+        """Test that a short prefix does not materialize every matching name on the exact and prefix tiers."""
+        mock_session = MagicMock()
+        mock_session_factory.return_value = mock_session
+        mock_session.execute.return_value.fetchall.return_value = []
+
+        self.db_methods.search_entities(entity_type="gene", search_pattern="d", taxon_curie="NCBITaxon:6239")
+
+        sql_texts = [str(call[0][0]) for call in mock_session.execute.call_args_list]
+        self.assertEqual(len(sql_texts), 3)
+        self.assertNotIn("MATERIALIZED", sql_texts[0])
+        self.assertNotIn("MATERIALIZED", sql_texts[1])
+        self.assertIn("matching_slots AS MATERIALIZED", sql_texts[2])
+
+    @patch("agr_curation_api.db_methods.DatabaseMethods._create_session")
     def test_unsupported_order_by_raises_error(self, mock_session_factory):
         """Test that an unknown order_by value is refused before any query runs."""
         mock_session = MagicMock()
