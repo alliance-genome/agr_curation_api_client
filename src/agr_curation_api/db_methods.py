@@ -1915,36 +1915,92 @@ class DatabaseMethods:
         finally:
             session.close()
 
+    # Slot annotation column, searchable name types and current-name type of each entity type that
+    # search_entities supports; the aliases of "agm" all search affected genomic models
+    _ENTITY_SEARCH_TYPES: Dict[str, Tuple[str, List[str], List[str], str]] = {
+        "gene": (
+            "singlegene_id",
+            ["GeneSymbolSlotAnnotation", "GeneSystematicNameSlotAnnotation", "GeneFullNameSlotAnnotation"],
+            ["GeneSynonymSlotAnnotation"],
+            "GeneSymbolSlotAnnotation",
+        ),
+        "allele": (
+            "singleallele_id",
+            ["AlleleSymbolSlotAnnotation"],
+            ["AlleleFullNameSlotAnnotation", "AlleleSynonymSlotAnnotation"],
+            "AlleleSymbolSlotAnnotation",
+        ),
+        "agm": (
+            "singleagm_id",
+            ["AgmFullNameSlotAnnotation", "AgmSecondaryIdSlotAnnotation"],
+            ["AgmSynonymSlotAnnotation"],
+            "AgmFullNameSlotAnnotation",
+        ),
+    }
+    _AGM_SEARCH_ALIASES = ("agm", "agms", "strain", "genotype", "fish")
+    # ORDER BY columns of each search_entities order_by value, for the columns of one table alias
+    _ENTITY_SEARCH_ORDERS: Dict[str, str] = {
+        "curie": "{alias}primaryexternalid",
+        "name": "UPPER({alias}displaytext), {alias}displaytext, {alias}primaryexternalid",
+    }
+
     def search_entities(
-        self, entity_type: str, search_pattern: str, taxon_curie: str, include_synonyms: bool = True, limit: int = 20
+        self,
+        entity_type: str,
+        search_pattern: str,
+        taxon_curie: str,
+        include_synonyms: bool = True,
+        limit: int = 20,
+        exclude_obsolete: bool = False,
+        exclude_internal: bool = False,
+        curie_prefix: Optional[str] = None,
+        order_by: str = "curie",
+        symbol_only: bool = False,
     ) -> List[Dict[str, Any]]:
         """Search entities with partial matching and synonym support.
 
         This method enables flexible searching where partial matches are supported
         (e.g., "rut" will find "rutabaga"). Results are ordered by relevance:
-        exact match > starts with > contains.
+        exact match > starts with > contains, and within each of these by CURIE, or by
+        matched name with order_by='name'.
 
         Args:
-            entity_type: Type of entity ('gene', 'allele', 'agm', 'construct')
+            entity_type: Type of entity ('gene', 'allele', 'agm', 'strain', 'genotype', 'fish')
             search_pattern: Search term (e.g., 'rut', 'rutabaga')
             taxon_curie: NCBI Taxon CURIE (e.g., 'NCBITaxon:7227' for Drosophila)
             include_synonyms: Include synonym fields in search (default: True)
             limit: Maximum number of results to return (default: 20)
+            exclude_obsolete: Leave out obsolete entities, such as dead genes (default: False).
+                Obsolete names are never matched, whatever this is set to.
+            exclude_internal: Leave out internal (not public) entities (default: False)
+            curie_prefix: Return only entities whose CURIE starts with this prefix, e.g.
+                'WB:WBTransgene' to tell WormBase transgenes from the variations that are
+                also alleles (default: None, no filter)
+            order_by: Order of the results within each relevance tier, which also decides
+                which results are kept when a tier has more matches than the limit:
+                'curie' (default) or 'name', the matched name in case-insensitive
+                alphabetical order, as an autocomplete lists them
+            symbol_only: Match only the entity's symbol (the full name for AGMs, which have no
+                symbol), plus its synonyms when include_synonyms is True. Full names, systematic
+                names and secondary IDs are not matched, so that e.g. "daf-1" does not find din-1
+                through its full name "DAF-12 Interacting Protein 1" (default: False)
 
         Returns:
             List of dictionaries with keys:
                 - entity_curie: Primary external ID
-                - is_obsolete: Whether entity is obsolete
-                - entity: Matched display text
+                - is_obsolete: Whether the matched name is obsolete (always False: obsolete names
+                  are never matched). Use entity_is_obsolete to know whether the entity is.
+                - entity: Matched display text (a symbol, name, systematic name or synonym)
+                - symbol: The entity's current symbol (full name for AGMs), None if it has none
+                - entity_is_obsolete: Whether the entity itself is obsolete, e.g. a dead gene
                 - match_type: Type of match ('exact', 'starts_with', 'contains')
                 - relevance: Relevance score (1=exact, 2=starts with, 3=contains)
 
         Example:
-            # Find Drosophila genes matching "rut"
+            # Find current C. elegans genes matching "unc-2", without dead genes
             results = db.search_entities(
-                'gene', 'rut', 'NCBITaxon:7227'
+                'gene', 'unc-2', 'NCBITaxon:6239', exclude_obsolete=True
             )
-            # Returns: rutabaga gene (FB:FBgn0003301) with synonym matches
 
         Notes:
             - Case-insensitive search
@@ -1957,80 +2013,78 @@ class DatabaseMethods:
             - Tier 3 fallback ensures comprehensive results
             - Functional index on UPPER(displaytext) enables Tier 1 and 2 optimization
 
-            Performance Characteristics:
-            - Best case (exact match): 5-20ms (50-200x faster)
-            - Good case (prefix match): 10-40ms (25-100x faster)
-            - Worst case (contains only): ~1000ms (similar to previous performance)
-            - Average case: ~100-200ms (5-10x faster)
-
             TODO - Future Enhancements:
             - This method is currently DATABASE-ONLY (no API or GraphQL implementation)
-            - May be unified with ABC autocomplete functionality (pending discussion)
             - API/GraphQL implementations may be added later for complete data source fallback
-            - When unified, should follow the db -> graphql -> api fallback pattern used in client.py
             - Phase 2 optimization: Add pg_trgm extension for 50-100x improvement (all queries 10-30ms)
         """
         if not search_pattern:
             return []
 
+        entity_type = entity_type.lower()
+        search_type = "agm" if entity_type in self._AGM_SEARCH_ALIASES else entity_type
+        if search_type not in self._ENTITY_SEARCH_TYPES:
+            raise AGRAPIError(f"Unsupported entity_type for search: '{entity_type}'")
+        if order_by not in self._ENTITY_SEARCH_ORDERS:
+            raise AGRAPIError(f"Unsupported order_by for search: '{order_by}' (use 'curie' or 'name')")
+        entity_id_field, name_types, synonym_types, symbol_type = self._ENTITY_SEARCH_TYPES[search_type]
+        if symbol_only:
+            # Allele full names are listed with the synonym types: keep only the true synonyms
+            name_types = [symbol_type]
+            synonym_types = [t for t in synonym_types if t.endswith("SynonymSlotAnnotation")]
+        annotation_types = name_types + synonym_types if include_synonyms else name_types
+
+        entity_filters = []
+        filter_params: Dict[str, Any] = {}
+        if exclude_obsolete:
+            entity_filters.append("AND be.obsolete = false")
+        if exclude_internal:
+            entity_filters.append("AND be.internal = false")
+        if curie_prefix:
+            entity_filters.append("AND be.primaryexternalid LIKE :curie_prefix")
+            filter_params["curie_prefix"] = self._escape_like(curie_prefix) + "%"
+        search_upper = search_pattern.upper()
+
+        tiers = [
+            ("exact", 1, "UPPER(sa.displaytext) = :search_exact", {"search_exact": search_upper}),
+            (
+                "starts_with",
+                2,
+                "UPPER(sa.displaytext) LIKE :search_starts AND UPPER(sa.displaytext) != :search_exact",
+                {"search_starts": f"{search_upper}%", "search_exact": search_upper},
+            ),
+            (
+                "contains",
+                3,
+                "UPPER(sa.displaytext) LIKE :search_contains AND UPPER(sa.displaytext) NOT LIKE :search_starts",
+                {"search_contains": f"%{search_upper}%", "search_starts": f"{search_upper}%"},
+            ),
+        ]
+
         session = self._create_session()
         try:
-            entity_type = entity_type.lower()
-            search_upper = search_pattern.upper()
-
-            # Build SlotAnnotation types list based on entity type
-            if entity_type == "gene":
-                annotation_types = [
-                    "'GeneSymbolSlotAnnotation'",
-                    "'GeneSystematicNameSlotAnnotation'",
-                    "'GeneFullNameSlotAnnotation'",
-                ]
-                if include_synonyms:
-                    annotation_types.append("'GeneSynonymSlotAnnotation'")
-            elif entity_type == "allele":
-                annotation_types = ["'AlleleSymbolSlotAnnotation'"]
-                if include_synonyms:
-                    annotation_types.extend(["'AlleleFullNameSlotAnnotation'", "'AlleleSynonymSlotAnnotation'"])
-            elif entity_type in ["agm", "agms", "strain", "genotype", "fish"]:
-                annotation_types = ["'AgmFullNameSlotAnnotation'", "'AgmSecondaryIdSlotAnnotation'"]
-                if include_synonyms:
-                    annotation_types.append("'AgmSynonymSlotAnnotation'")
-            else:
-                raise AGRAPIError(f"Unsupported entity_type for search: '{entity_type}'")
-
-            annotation_types_str = ", ".join(annotation_types)
-            results = []
-
-            # Tier 1: Try exact match first (fast - uses B-tree index)
-            exact_results = self._search_exact_match(
-                session, entity_type, search_upper, taxon_curie, annotation_types_str
-            )
-            results.extend(exact_results)
-
-            # If we have enough results, return early
-            if len(results) >= limit:
-                return results[:limit]
-
-            # Tier 2: Try prefix match (fast - uses B-tree index)
-            exclude_curies = {r["entity_curie"] for r in results}
-            remaining_limit = limit - len(results)
-            prefix_results = self._search_prefix_match(
-                session, entity_type, search_upper, taxon_curie, annotation_types_str, exclude_curies, remaining_limit
-            )
-            results.extend(prefix_results)
-
-            # If we have enough results, return early
-            if len(results) >= limit:
-                return results[:limit]
-
-            # Tier 3: Fall back to contains match (slow - sequential scan)
-            exclude_curies = {r["entity_curie"] for r in results}
-            remaining_limit = limit - len(results)
-            contains_results = self._search_contains_match(
-                session, entity_type, search_upper, taxon_curie, annotation_types_str, exclude_curies, remaining_limit
-            )
-            results.extend(contains_results)
-
+            results: List[Dict[str, Any]] = []
+            for match_type, relevance, match_condition, match_params in tiers:
+                remaining_limit = limit - len(results)
+                if remaining_limit <= 0:
+                    break
+                results.extend(
+                    self._search_entity_tier(
+                        session=session,
+                        match_type=match_type,
+                        relevance=relevance,
+                        match_condition=match_condition,
+                        params={**match_params, **filter_params},
+                        entity_id_field=entity_id_field,
+                        annotation_types=annotation_types,
+                        symbol_type=symbol_type,
+                        taxon_curie=taxon_curie,
+                        entity_filters="\n                    ".join(entity_filters),
+                        order_by=order_by,
+                        exclude_curies={r["entity_curie"] for r in results},
+                        limit=remaining_limit,
+                    )
+                )
             return results[:limit]
 
         except Exception as e:
@@ -2038,263 +2092,105 @@ class DatabaseMethods:
         finally:
             session.close()
 
-    def _search_exact_match(
-        self, session: Session, entity_type: str, search_upper: str, taxon_curie: str, annotation_types_str: str
-    ) -> List[Dict[str, Any]]:
-        """Tier 1: Exact match search using B-tree index.
+    @staticmethod
+    def _escape_like(value: str) -> str:
+        """Escape the LIKE wildcards in a value, so that they match themselves."""
+        return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
-        Uses UPPER(displaytext) = 'PATTERN' which can use the functional B-tree index.
-        Expected performance: 5-20ms
-
-        Args:
-            session: SQLAlchemy session
-            entity_type: Type of entity ('gene', 'allele', 'agm')
-            search_upper: Uppercase search pattern
-            taxon_curie: NCBI Taxon CURIE
-            annotation_types_str: Comma-separated annotation types (already quoted)
-
-        Returns:
-            List of matching entities with structure:
-                - entity_curie: Primary external ID
-                - is_obsolete: Whether entity is obsolete
-                - entity: Matched display text
-                - match_type: Always 'exact'
-                - relevance: Always 1
-        """
-        if entity_type == "gene":
-            entity_id_field = "singlegene_id"
-            entity_table = "gene g"
-            join_condition = "g.id = sa.singlegene_id"
-            entity_alias = "g"
-        elif entity_type == "allele":
-            entity_id_field = "singleallele_id"
-            entity_table = "allele a"
-            join_condition = "a.id = sa.singleallele_id"
-            entity_alias = "a"
-        elif entity_type in ["agm", "agms", "strain", "genotype", "fish"]:
-            entity_id_field = "singleagm_id"
-            entity_table = "affectedgenomicmodel agm"
-            join_condition = "agm.id = sa.singleagm_id"
-            entity_alias = "agm"
-        else:
-            return []
-
-        sql_query = text(f"""
-            SELECT DISTINCT ON (be.primaryexternalid)
-                be.primaryexternalid,
-                sa.obsolete,
-                sa.displaytext,
-                'exact' as match_type,
-                1 as relevance
-            FROM slotannotation sa
-            JOIN {entity_table} ON {join_condition}
-            JOIN biologicalentity be ON be.id = {entity_alias}.id
-            JOIN ontologyterm ot ON be.taxon_id = ot.id
-            WHERE sa.slotannotationtype IN ({annotation_types_str})
-            AND sa.obsolete = false
-            AND UPPER(sa.displaytext) = :search_exact
-            AND sa.{entity_id_field} IS NOT NULL
-            AND ot.curie = :taxon
-            ORDER BY be.primaryexternalid, sa.displaytext
-        """)
-
-        rows = session.execute(sql_query, {"search_exact": search_upper, "taxon": taxon_curie}).fetchall()
-
-        return [
-            {"entity_curie": row[0], "is_obsolete": row[1], "entity": row[2], "match_type": row[3], "relevance": row[4]}
-            for row in rows
-        ]
-
-    def _search_prefix_match(
+    def _search_entity_tier(
         self,
         session: Session,
-        entity_type: str,
-        search_upper: str,
+        match_type: str,
+        relevance: int,
+        match_condition: str,
+        params: Dict[str, Any],
+        entity_id_field: str,
+        annotation_types: List[str],
+        symbol_type: str,
         taxon_curie: str,
-        annotation_types_str: str,
+        entity_filters: str,
         exclude_curies: Set[str],
         limit: int,
+        order_by: str = "curie",
     ) -> List[Dict[str, Any]]:
-        """Tier 2: Prefix match search using B-tree index.
+        """Run one tier (exact, starts with or contains) of search_entities.
 
-        Uses UPPER(displaytext) LIKE 'PATTERN%' which can use the functional B-tree index.
-        Expected performance: 5-20ms
-
-        Args:
-            session: SQLAlchemy session
-            entity_type: Type of entity ('gene', 'allele', 'agm')
-            search_upper: Uppercase search pattern
-            taxon_curie: NCBI Taxon CURIE
-            annotation_types_str: Comma-separated annotation types (already quoted)
-            exclude_curies: Set of entity CURIEs to exclude (from exact matches)
-            limit: Maximum results to return
-
-        Returns:
-            List of matching entities with structure:
-                - entity_curie: Primary external ID
-                - is_obsolete: Whether entity is obsolete
-                - entity: Matched display text
-                - match_type: Always 'starts_with'
-                - relevance: Always 2
+        The matching names are found first in a MATERIALIZED CTE: the exact and prefix
+        conditions use the functional B-tree index on UPPER(displaytext), the contains
+        condition needs a sequential scan. Each entity is returned once, with the first
+        of its matching names in alphabetical order; the current symbol is looked up
+        only for the entities returned.
         """
-        if entity_type == "gene":
-            entity_id_field = "singlegene_id"
-            entity_table = "gene g"
-            join_condition = "g.id = sa.singlegene_id"
-            entity_alias = "g"
-        elif entity_type == "allele":
-            entity_id_field = "singleallele_id"
-            entity_table = "allele a"
-            join_condition = "a.id = sa.singleallele_id"
-            entity_alias = "a"
-        elif entity_type in ["agm", "agms", "strain", "genotype", "fish"]:
-            entity_id_field = "singleagm_id"
-            entity_table = "affectedgenomicmodel agm"
-            join_condition = "agm.id = sa.singleagm_id"
-            entity_alias = "agm"
-        else:
-            return []
-
-        # Build exclusion clause
-        if exclude_curies:
-            exclude_clause = "AND be.primaryexternalid NOT IN :exclude_curies"
-        else:
-            exclude_clause = ""
-
-        sql_query = text(f"""
-            SELECT DISTINCT ON (be.primaryexternalid)
-                be.primaryexternalid,
-                sa.obsolete,
-                sa.displaytext,
-                'starts_with' as match_type,
-                2 as relevance
-            FROM slotannotation sa
-            JOIN {entity_table} ON {join_condition}
-            JOIN biologicalentity be ON be.id = {entity_alias}.id
-            JOIN ontologyterm ot ON be.taxon_id = ot.id
-            WHERE sa.slotannotationtype IN ({annotation_types_str})
-            AND sa.obsolete = false
-            AND UPPER(sa.displaytext) LIKE :search_starts
-            AND UPPER(sa.displaytext) != :search_exact
-            AND sa.{entity_id_field} IS NOT NULL
-            AND ot.curie = :taxon
-            {exclude_clause}
-            ORDER BY be.primaryexternalid, sa.displaytext
-            LIMIT :limit
-        """)
-
-        params = {
-            "search_starts": f"{search_upper}%",
-            "search_exact": search_upper,
-            "taxon": taxon_curie,
-            "limit": limit,
-        }
-        if exclude_curies:
-            params["exclude_curies"] = tuple(exclude_curies)
-
-        rows = session.execute(sql_query, params).fetchall()
-
-        return [
-            {"entity_curie": row[0], "is_obsolete": row[1], "entity": row[2], "match_type": row[3], "relevance": row[4]}
-            for row in rows
-        ]
-
-    def _search_contains_match(
-        self,
-        session: Session,
-        entity_type: str,
-        search_upper: str,
-        taxon_curie: str,
-        annotation_types_str: str,
-        exclude_curies: Set[str],
-        limit: int,
-    ) -> List[Dict[str, Any]]:
-        """Tier 3: Contains match search using MATERIALIZED CTE.
-
-        Uses UPPER(displaytext) LIKE '%PATTERN%' which CANNOT use B-tree index.
-        Requires sequential scan. Expected performance: ~990ms
-
-        Args:
-            session: SQLAlchemy session
-            entity_type: Type of entity ('gene', 'allele', 'agm')
-            search_upper: Uppercase search pattern
-            taxon_curie: NCBI Taxon CURIE
-            annotation_types_str: Comma-separated annotation types (already quoted)
-            exclude_curies: Set of entity CURIEs to exclude (from exact/prefix matches)
-            limit: Maximum results to return
-
-        Returns:
-            List of matching entities with structure:
-                - entity_curie: Primary external ID
-                - is_obsolete: Whether entity is obsolete
-                - entity: Matched display text
-                - match_type: Always 'contains'
-                - relevance: Always 3
-        """
-        if entity_type == "gene":
-            entity_id_field = "singlegene_id"
-            entity_table = "gene"
-            entity_alias = "g"
-        elif entity_type == "allele":
-            entity_id_field = "singleallele_id"
-            entity_table = "allele"
-            entity_alias = "a"
-        elif entity_type in ["agm", "agms", "strain", "genotype", "fish"]:
-            entity_id_field = "singleagm_id"
-            entity_table = "affectedgenomicmodel"
-            entity_alias = "agm"
-        else:
-            return []
-
-        # Build exclusion clause
-        if exclude_curies:
-            exclude_clause = "AND be.primaryexternalid NOT IN :exclude_curies"
-        else:
-            exclude_clause = ""
-
-        # Use MATERIALIZED CTE to force displaytext lookup first
+        exclude_clause = "AND be.primaryexternalid NOT IN :exclude_curies" if exclude_curies else ""
+        order_columns = self._ENTITY_SEARCH_ORDERS[order_by]
         sql_query = text(f"""
             WITH matching_slots AS MATERIALIZED (
-                SELECT
-                    sa.{entity_id_field},
-                    sa.displaytext,
-                    sa.obsolete
+                SELECT sa.{entity_id_field} AS entity_id, sa.displaytext, sa.obsolete
                 FROM slotannotation sa
-                WHERE sa.slotannotationtype IN ({annotation_types_str})
+                WHERE sa.slotannotationtype IN :annotation_types
                 AND sa.obsolete = false
-                AND UPPER(sa.displaytext) LIKE :search_contains
-                AND UPPER(sa.displaytext) NOT LIKE :search_starts
+                AND {match_condition}
                 AND sa.{entity_id_field} IS NOT NULL
+            ),
+            matching_entities AS (
+                SELECT DISTINCT ON (be.primaryexternalid)
+                    be.id, be.primaryexternalid, be.obsolete AS entity_obsolete, ms.obsolete, ms.displaytext
+                FROM matching_slots ms
+                JOIN biologicalentity be ON be.id = ms.entity_id
+                JOIN ontologyterm ot ON be.taxon_id = ot.id
+                WHERE ot.curie = :taxon
+                {entity_filters}
+                {exclude_clause}
+                ORDER BY be.primaryexternalid, ms.displaytext
+            ),
+            best_entities AS (
+                SELECT * FROM matching_entities
+                ORDER BY {order_columns.format(alias="")}
+                LIMIT :limit
             )
-            SELECT DISTINCT ON (be.primaryexternalid)
-                be.primaryexternalid,
-                ms.obsolete,
-                ms.displaytext,
-                'contains' as match_type,
-                3 as relevance
-            FROM matching_slots ms
-            JOIN {entity_table} {entity_alias} ON {entity_alias}.id = ms.{entity_id_field}
-            JOIN biologicalentity be ON be.id = {entity_alias}.id
-            JOIN ontologyterm ot ON be.taxon_id = ot.id
-            WHERE ot.curie = :taxon
-            {exclude_clause}
-            ORDER BY be.primaryexternalid, ms.displaytext
-            LIMIT :limit
-        """)
-
-        params = {
-            "search_contains": f"%{search_upper}%",
-            "search_starts": f"{search_upper}%",
+            SELECT
+                b.primaryexternalid,
+                b.obsolete,
+                b.displaytext,
+                '{match_type}' AS match_type,
+                {relevance} AS relevance,
+                symbol.displaytext AS symbol,
+                b.entity_obsolete
+            FROM best_entities b
+            LEFT JOIN LATERAL (
+                SELECT sym.displaytext
+                FROM slotannotation sym
+                WHERE sym.{entity_id_field} = b.id
+                AND sym.slotannotationtype = :symbol_type
+                AND sym.obsolete = false
+                ORDER BY sym.id
+                LIMIT 1
+            ) symbol ON true
+            ORDER BY {order_columns.format(alias="b.")}
+        """).bindparams(bindparam("annotation_types", expanding=True))
+        query_params: Dict[str, Any] = {
+            **params,
+            "annotation_types": annotation_types,
+            "symbol_type": symbol_type,
             "taxon": taxon_curie,
             "limit": limit,
         }
         if exclude_curies:
-            params["exclude_curies"] = tuple(exclude_curies)
+            sql_query = sql_query.bindparams(bindparam("exclude_curies", expanding=True))
+            query_params["exclude_curies"] = sorted(exclude_curies)
 
-        rows = session.execute(sql_query, params).fetchall()
+        rows = session.execute(sql_query, query_params).fetchall()
 
         return [
-            {"entity_curie": row[0], "is_obsolete": row[1], "entity": row[2], "match_type": row[3], "relevance": row[4]}
+            {
+                "entity_curie": row[0],
+                "is_obsolete": row[1],
+                "entity": row[2],
+                "match_type": row[3],
+                "relevance": row[4],
+                "symbol": row[5],
+                "entity_is_obsolete": row[6],
+            }
             for row in rows
         ]
 
@@ -3718,37 +3614,63 @@ class DatabaseMethods:
             session.close()
 
     # Species search methods (from agr_literature_service ateam_db_helpers.py)
-    def search_species(self, species: str, limit: int = 10) -> List[Dict[str, str]]:
+    # ORDER BY of each search_species order_by value
+    _SPECIES_SEARCH_ORDERS: Dict[str, str] = {
+        "curie": "curie",
+        "name": "UPPER(name), name, curie",
+    }
+
+    def search_species(
+        self,
+        species: str,
+        limit: int = 10,
+        exclude_obsolete: bool = False,
+        order_by: Optional[str] = None,
+    ) -> List[Dict[str, str]]:
         """Search for species by name or CURIE.
 
         Args:
             species: Species name or CURIE prefix to search for
             limit: Maximum number of results
+            exclude_obsolete: Leave out obsolete taxa (default: False)
+            order_by: Order of the results, which also decides which are kept at the limit:
+                None (default, database order), 'curie', or 'name' (case-insensitive
+                alphabetical, as an autocomplete lists them)
 
         Returns:
             List of dictionaries with curie and name keys
 
         Example:
             results = db_methods.search_species('elegans')
+            # Autocomplete: current taxa only, alphabetical
+            results = db_methods.search_species('Caenorhabditis', exclude_obsolete=True, order_by='name')
         """
+        if order_by is not None and order_by not in self._SPECIES_SEARCH_ORDERS:
+            raise AGRAPIError(f"Unsupported order_by for species search: '{order_by}' (use 'curie' or 'name')")
+        obsolete_filter = "AND obsolete = false" if exclude_obsolete else ""
+        order_clause = f"ORDER BY {self._SPECIES_SEARCH_ORDERS[order_by]}" if order_by else ""
         session = self._create_session()
         try:
             if species.upper().startswith("NCBITAXON"):
                 search_query = f"{species.upper()}%"
-                sql_query = text("""
+                sql_query = text(f"""
                 SELECT curie, name
                 FROM ontologyterm
                 WHERE ontologytermtype = 'NCBITaxonTerm'
                 AND UPPER(curie) LIKE :search_query
+                {obsolete_filter}
+                {order_clause}
                 LIMIT :limit
                 """)
             else:
                 search_query = f"%{species.upper()}%"
-                sql_query = text("""
+                sql_query = text(f"""
                 SELECT curie, name
                 FROM ontologyterm
                 WHERE ontologytermtype = 'NCBITaxonTerm'
                 AND UPPER(name) LIKE :search_query
+                {obsolete_filter}
+                {order_clause}
                 LIMIT :limit
                 """)
 
