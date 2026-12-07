@@ -60,10 +60,9 @@ def test_curation_validation_helpers_against_live_curation_db():
     obsolete_reference_curie = scalar_or_none(
         db,
         """
-        SELECT ice.curie
-        FROM informationcontententity ice
-        JOIN reference r ON r.id = ice.id
-        WHERE ice.obsolete = true
+        SELECT r.curie
+        FROM reference r
+        WHERE r.obsolete = true
         LIMIT 1
         """,
     )
