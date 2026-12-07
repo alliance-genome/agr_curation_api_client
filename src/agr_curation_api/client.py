@@ -1290,12 +1290,21 @@ class AGRCurationAPIClient:
         )
 
     # Species search methods (DB only, from agr_literature_service)
-    def search_species(self, species: str, limit: int = 10) -> List[Dict[str, str]]:
+    def search_species(
+        self,
+        species: str,
+        limit: int = 10,
+        exclude_obsolete: bool = False,
+        order_by: Optional[str] = None,
+    ) -> List[Dict[str, str]]:
         """Search for species by name or CURIE.
 
         Args:
             species: Species name or CURIE prefix to search for
             limit: Maximum number of results
+            exclude_obsolete: Leave out obsolete taxa (default: False)
+            order_by: None (default, database order), 'curie' or 'name' (case-insensitive
+                alphabetical); it also decides which results are kept at the limit
 
         Returns:
             List of dictionaries with curie and name keys
@@ -1303,4 +1312,6 @@ class AGRCurationAPIClient:
         Example:
             results = client.search_species('elegans')
         """
-        return self._get_db_methods().search_species(species=species, limit=limit)
+        return self._get_db_methods().search_species(
+            species=species, limit=limit, exclude_obsolete=exclude_obsolete, order_by=order_by
+        )

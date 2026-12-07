@@ -443,7 +443,40 @@ allele_results = client.db.search_entities(
 
 # Supported entity types: 'gene', 'allele', 'agm', 'strain', 'genotype', 'fish'
 # Results are ordered by relevance (exact matches first, then starts-with, then contains)
+
+# Autocomplete for authors: current WormBase transgenes only
+transgene_results = client.db.search_entities(
+    entity_type='allele',
+    search_pattern='ayIs1',
+    taxon_curie='NCBITaxon:6239',
+    exclude_obsolete=True,               # leave out obsolete entities, e.g. dead genes
+    exclude_internal=True,               # leave out internal (not public) entities
+    curie_prefix='WB:WBTransgene',       # WormBase transgenes are alleles, like variations (WB:WBVar)
+    order_by='name',                     # alphabetical within each tier (default 'curie')
+    symbol_only=True,                    # match symbols (and synonyms), not full or systematic names
+)
+for result in transgene_results:
+    # 'entity' is the name that matched (it may be a synonym); 'symbol' is the entity's current symbol
+    print(f"{result['symbol']} ({result['entity_curie']}), matched on {result['entity']}")
 ```
+
+Each result also has `entity_is_obsolete`, which tells whether the entity itself is obsolete.
+`is_obsolete` is about the matched name, and it is always False because obsolete names are never matched.
+`exclude_obsolete`, `exclude_internal`, `curie_prefix` and `symbol_only` are all off by default. With
+`symbol_only=True` a gene search for `daf-1` no longer finds din-1 through its full name "DAF-12 Interacting Protein 1". Within each relevance tier, results
+are ordered by CURIE unless `order_by='name'` is given; the same order decides which matches are kept when a tier has
+more of them than `limit`.
+
+### Species Search
+
+```python
+# Autocomplete: current taxa only, in alphabetical order (both options are off by default)
+species_results = client.search_species('Caenorhabditis', limit=20, exclude_obsolete=True, order_by='name')
+```
+
+`order_by` is `None` (database order, the default), `'curie'` or `'name'`, and also decides which taxa are kept
+at the limit. Only current NCBI names are matched: the A-team holds no taxon synonyms, so an older name such as
+"Lactobacillus plantarum" finds nothing.
 
 ### Generic Search
 
