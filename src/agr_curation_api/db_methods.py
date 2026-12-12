@@ -61,6 +61,7 @@ _LITERATURE_XREF_PREFIXES = {
     "FB", "MGI", "RGD", "SGD", "WB", "WORMBASE", "XB", "XENBASE", "ZFIN",
 }
 _AGRKB_CURIE_RE = re.compile(r"^AGR(?:KB)?:", re.IGNORECASE)
+_EXACT_AGRKB_CURIE_RE = re.compile(r"^AGRKB:", re.IGNORECASE)
 
 
 def _gene_type_filter_sql(so_terms: Sequence[str], include_descendants: bool) -> Tuple[str, str]:
@@ -4556,11 +4557,12 @@ class DatabaseMethods:
         }
         subtype_table, slot_fk, slot_type = subtype_config[entity_type]
 
-        is_agrkb = bool(_AGRKB_CURIE_RE.match(cleaned))
+        is_agrkb = bool(_EXACT_AGRKB_CURIE_RE.match(cleaned))
         id_column = "b.curie" if is_agrkb else "b.primaryexternalid"
+        lookup_identifier = f"AGRKB:{cleaned.split(':', 1)[1]}" if is_agrkb else cleaned
 
         conditions = [f"{id_column} = :identifier"]
-        params: Dict[str, Any] = {"identifier": cleaned, "slot_type": slot_type}
+        params: Dict[str, Any] = {"identifier": lookup_identifier, "slot_type": slot_type}
 
         if not include_obsolete:
             conditions.append("b.obsolete = false")
@@ -4616,6 +4618,8 @@ class DatabaseMethods:
 
             if secondary_identifier and secondary_identifier.strip():
                 sec = secondary_identifier.strip()
+                if _EXACT_AGRKB_CURIE_RE.match(sec):
+                    sec = f"AGRKB:{sec.split(':', 1)[1]}"
                 expected_other = record_primary_ext if is_agrkb else record_curie
                 if expected_other != sec:
                     return None

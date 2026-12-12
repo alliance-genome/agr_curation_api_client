@@ -36,11 +36,13 @@ def _mock_response(
     status_code: int = 200,
     payload: Any = None,
     reason: str = "OK",
+    text: str = "",
     json_error: Optional[Exception] = None,
 ) -> MagicMock:
     resp = MagicMock(spec=requests.Response)
     resp.status_code = status_code
     resp.reason = reason
+    resp.text = text
     if json_error is not None:
         resp.json.side_effect = json_error
     else:
@@ -94,12 +96,112 @@ class TestPooledTransportAndAuth:
             assert auth_headers == ["Bearer tok-1", "Bearer tok-2"]
         client.close()
 
-    def test_lazy_cognito_auth_initializes_only_once_on_failure(self) -> None:
+    def test_lazy_cognito_auth_retries_after_transient_failure_and_caches_on_success(self) -> None:
         client = AGRCurationAPIClient(config=APIConfig(base_url="https://curation.alliancegenome.org/api"))
-        with patch("agr_curation_api.client.get_authentication_token", side_effect=RuntimeError("no creds")) as mock_get:
+        with patch(
+            "agr_curation_api.client.get_authentication_token",
+            side_effect=[
+                RuntimeError("transient cognito outage"),
+                "   ",
+                "bad\r\ntoken",
+                "recovered-jwt-token",
+            ],
+        ) as mock_get:
             assert client._get_auth_token() is None
-            assert client._get_auth_token() is None
-            mock_get.assert_called_once()
+            with pytest.raises(AGRAuthenticationError):
+                client._get_auth_token()
+            with pytest.raises(AGRAuthenticationError):
+                client._get_auth_token()
+            assert client._get_auth_token() == "recovered-jwt-token"
+            # Cached after first valid retrieval
+            assert client._get_auth_token() == "recovered-jwt-token"
+            assert mock_get.call_count == 4
+        client.close()
+
+    def test_graphql_http_error_includes_truncated_body_and_redacts_credentials(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        sentinel_tok = "synthetic-bearer-credential-9911"
+        sentinel_hdr = "custom  header-secret-7744"
+        client = AGRCurationAPIClient(
+            config=APIConfig(
+                auth_token=sentinel_tok,
+                auth_mode="bearer",
+                headers={"X-Custom-Key": sentinel_hdr},
+            )
+        )
+        session = client._get_http_session()
+
+        long_body = (
+            f'GraphQL syntax error: rejected Bearer {sentinel_tok} '
+            f'and Authorization: Basic basic-secret-marker '
+            f'and {{"Authorization": "json-opaque-secret"}} '
+            f'and Authorization: APIToken leaked-other-token and {sentinel_hdr} '
+            + ("x" * 700)
+        )
+        for status, exc_type in [
+            (400, AGRAPIError),
+            (429, AGRRateLimitError),
+            (500, AGRAPIError),
+            (502, AGRServiceUnavailableError),
+        ]:
+            with patch.object(
+                session,
+                "request",
+                return_value=_mock_response(
+                    status_code=status,
+                    reason=f"Rejected Bearer {sentinel_tok}",
+                    text=long_body,
+                ),
+            ):
+                with pytest.raises(exc_type) as exc_info:
+                    client._make_graphql_request("{ bad }")
+                msg = str(exc_info.value)
+                assert "GraphQL syntax error:" in msg
+                assert "[REDACTED]" in msg
+                assert sentinel_tok not in msg
+                assert sentinel_hdr not in msg
+                assert "custom header-secret-7744" not in msg
+                assert "basic-secret-marker" not in msg
+                assert "json-opaque-secret" not in msg
+                assert "leaked-other-token" not in msg
+                assert msg.endswith("...")
+                assert len(msg) < 620
+
+        # Fallback debug logging also never receives reflected credentials
+        with caplog.at_level("DEBUG", logger="agr_curation_api.client"):
+            with patch.object(
+                session,
+                "request",
+                return_value=_mock_response(
+                    status_code=500,
+                    reason=f"Rejected Bearer {sentinel_tok}",
+                    text=long_body,
+                ),
+            ):
+                with pytest.raises(AGRAPIError):
+                    client._execute_with_fallback(
+                        db_func=None,
+                        graphql_func=lambda: client._make_graphql_request("{ bad }"),
+                        api_func=None,
+                        method_name="test_gql_fallback",
+                    )
+        assert sentinel_tok not in caplog.text
+        assert sentinel_hdr not in caplog.text
+        assert "custom header-secret-7744" not in caplog.text
+        assert "basic-secret-marker" not in caplog.text
+        assert "json-opaque-secret" not in caplog.text
+        assert "leaked-other-token" not in caplog.text
+
+        # 401/403 remain sanitized without echoing upstream response body
+        with patch.object(
+            session,
+            "request",
+            return_value=_mock_response(status_code=401, reason="Unauthorized", text="sensitive upstream detail"),
+        ):
+            with pytest.raises(AGRAuthenticationError) as auth_exc:
+                client._make_graphql_request("{ ok }")
+            assert "sensitive upstream detail" not in str(auth_exc.value)
         client.close()
 
     @pytest.mark.parametrize(
@@ -795,6 +897,51 @@ class TestExactDatabaseVerification:
         sess_null.execute.return_value = _FakeExecuteResult([null_curie_row])
         with patch.object(db, "_create_session", return_value=sess_null):
             assert db.get_entity_exact("SGD:S000203468", entity_type="agm") is None
+
+        # Lowercase agrkb: prefix normalizes to uppercase AGRKB: for exact b.curie index lookup and secondary check
+        sess_lower = MagicMock()
+        sess_lower.execute.return_value = _FakeExecuteResult([row])
+        with patch.object(db, "_create_session", return_value=sess_lower):
+            rec_lower = db.get_entity_exact(
+                "agrkb:108000000045346",
+                entity_type="agm",
+                secondary_identifier="SGD:S000203468",
+            )
+        assert rec_lower is not None
+        assert rec_lower.curie == "AGRKB:108000000045346"
+        assert "b.curie = :identifier" in str(sess_lower.execute.call_args.args[0])
+        assert sess_lower.execute.call_args.args[1]["identifier"] == "AGRKB:108000000045346"
+
+        sess_sec_lower = MagicMock()
+        sess_sec_lower.execute.return_value = _FakeExecuteResult([row])
+        with patch.object(db, "_create_session", return_value=sess_sec_lower):
+            rec_sec_lower = db.get_entity_exact(
+                "SGD:S000203468",
+                entity_type="agm",
+                secondary_identifier="agrkb:108000000045346",
+            )
+        assert rec_sec_lower is not None
+        assert rec_sec_lower.curie == "AGRKB:108000000045346"
+
+        # Distinct AGR: prefix must NOT be rewritten to AGRKB: in primary or secondary paths
+        sess_agr_primary = MagicMock()
+        sess_agr_primary.execute.return_value = _FakeExecuteResult([])
+        with patch.object(db, "_create_session", return_value=sess_agr_primary):
+            assert db.get_entity_exact("AGR:108000000045346", entity_type="agm") is None
+        assert "b.primaryexternalid = :identifier" in str(sess_agr_primary.execute.call_args.args[0])
+        assert sess_agr_primary.execute.call_args.args[1]["identifier"] == "AGR:108000000045346"
+
+        sess_agr_secondary = MagicMock()
+        sess_agr_secondary.execute.return_value = _FakeExecuteResult([row])
+        with patch.object(db, "_create_session", return_value=sess_agr_secondary):
+            assert (
+                db.get_entity_exact(
+                    "SGD:S000203468",
+                    entity_type="agm",
+                    secondary_identifier="AGR:108000000045346",
+                )
+                is None
+            )
 
     def test_get_reference_exact_queries_reference_curie_directly(self) -> None:
         db = DatabaseMethods(config=DatabaseConfig(connection_url="postgresql://u:p@localhost/curation"))

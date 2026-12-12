@@ -7,6 +7,7 @@ This refactored client supports three data access methods:
 """
 
 import logging
+import re
 import socket
 import threading
 from datetime import datetime, timezone
@@ -51,6 +52,12 @@ from .models import (
 )
 
 logger = logging.getLogger(__name__)
+
+_AUTH_SCHEME_SECRET_RE = re.compile(r"(?i)\b(Bearer|APIToken|Basic|Token)\s+[^\s\",;'}\]]+")
+_AUTH_HEADER_SECRET_RE = re.compile(
+    r"""(?i)(["']?authorization["']?\s*[:=]\s*["']?)(?:(?:Bearer|APIToken|Basic|Token)\s+)?[^\s"',;}\]]+"""
+)
+_NON_SECRET_HEADER_KEYS = frozenset({"content-type", "accept", "user-agent"})
 
 
 class _NoNetrcAuth(AuthBase):
@@ -255,12 +262,18 @@ class AGRCurationAPIClient:
             return self.config.auth_token
 
         with self._lock:
-            if not self._auth_token_initialized:
-                if not self.config.auth_token:
-                    try:
-                        self.config.auth_token = get_authentication_token()
-                    except Exception as e:
-                        logger.warning(f"Failed to get authentication token ({type(e).__name__}). API/GraphQL calls may fail.")
+            if not self.config.auth_token:
+                try:
+                    token = get_authentication_token()
+                except Exception as e:
+                    logger.warning(f"Failed to get authentication token ({type(e).__name__}). API/GraphQL calls may fail.")
+                    return None
+                if token is None or token == "":
+                    return None
+                validated = _validate_auth_token(token)
+                self.config.auth_token = validated
+                self._auth_token_initialized = True
+            else:
                 self._auth_token_initialized = True
             return self.config.auth_token
 
@@ -458,22 +471,103 @@ class AGRCurationAPIClient:
 
         return filtered
 
-    def _raise_for_http_status(self, response: requests.Response, context: str = "HTTP error") -> None:
+    def _collect_sensitive_values(self, request_headers: Optional[Dict[str, str]] = None) -> List[str]:
+        """Collect active credential/header values that must be redacted from error snippets."""
+        secrets: Set[str] = set()
+        if self.config.auth_token:
+            stripped = self.config.auth_token.strip()
+            if stripped:
+                secrets.add(stripped)
+        for header_map in (self.config.headers or {}, request_headers or {}):
+            for key, value in header_map.items():
+                key_lower = str(key).strip().lower()
+                if key_lower in _NON_SECRET_HEADER_KEYS:
+                    continue
+                val_str = str(value).strip()
+                if not val_str:
+                    continue
+                collapsed_val = " ".join(val_str.split())
+                if key_lower == "authorization":
+                    secrets.add(val_str)
+                    if collapsed_val:
+                        secrets.add(collapsed_val)
+                    parts = val_str.split(None, 1)
+                    if len(parts) == 2 and parts[1].strip():
+                        secrets.add(parts[1].strip())
+                        secrets.add(" ".join(parts[1].split()))
+                elif len(val_str) >= 4:
+                    secrets.add(val_str)
+                    if collapsed_val and len(collapsed_val) >= 4:
+                        secrets.add(collapsed_val)
+        return sorted(secrets, key=len, reverse=True)
+
+    @staticmethod
+    def _redact_diagnostic_text(text: str, redact_values: Sequence[str] = ()) -> str:
+        """Redact exact credentials and auth header patterns before normalizing whitespace."""
+        sanitized = text
+        for secret in redact_values:
+            if secret:
+                sanitized = sanitized.replace(secret, "[REDACTED]")
+        sanitized = " ".join(sanitized.split())
+        for secret in redact_values:
+            if secret:
+                sanitized = sanitized.replace(secret, "[REDACTED]")
+        sanitized = _AUTH_HEADER_SECRET_RE.sub(r"\1[REDACTED]", sanitized)
+        sanitized = _AUTH_SCHEME_SECRET_RE.sub(r"\1 [REDACTED]", sanitized)
+        return sanitized
+
+    @classmethod
+    def _extract_error_body_snippet(
+        cls,
+        response: requests.Response,
+        max_chars: int = 500,
+        redact_values: Sequence[str] = (),
+    ) -> str:
+        """Return a redacted, single-line, truncated error response body snippet for diagnostics."""
+        raw_text = getattr(response, "text", None)
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            return ""
+        cleaned = cls._redact_diagnostic_text(raw_text, redact_values=redact_values)
+        if not cleaned:
+            return ""
+        if len(cleaned) > max_chars:
+            return f"{cleaned[:max_chars]}..."
+        return cleaned
+
+    def _raise_for_http_status(
+        self,
+        response: requests.Response,
+        context: str = "HTTP error",
+        *,
+        include_body: bool = False,
+        request_headers: Optional[Dict[str, str]] = None,
+    ) -> None:
         """Map non-200 HTTP responses to typed AGRAPIError subclasses."""
         status = response.status_code
-        reason = response.reason or "Unknown"
+        redact_values = self._collect_sensitive_values(request_headers)
+        raw_reason = response.reason if isinstance(response.reason, str) and response.reason.strip() else "Unknown"
+        reason = self._redact_diagnostic_text(raw_reason, redact_values=redact_values) or "Unknown"
         if status == 401:
             raise AGRAuthenticationError("Authentication failed", status_code=401)
         if status == 403:
             raise AGRAuthenticationError("Authorization failed", status_code=403)
+        body_snippet = (
+            self._extract_error_body_snippet(
+                response,
+                redact_values=redact_values,
+            )
+            if include_body
+            else ""
+        )
+        body_suffix = f" - {body_snippet}" if body_snippet else ""
         if status == 429:
-            raise AGRRateLimitError(f"Rate limit exceeded (HTTP 429: {reason})", status_code=429)
+            raise AGRRateLimitError(f"Rate limit exceeded (HTTP 429: {reason}){body_suffix}", status_code=429)
         if status in (502, 503, 504):
             raise AGRServiceUnavailableError(
-                f"Upstream service unavailable (HTTP {status}: {reason})",
+                f"Upstream service unavailable (HTTP {status}: {reason}){body_suffix}",
                 status_code=status,
             )
-        raise AGRAPIError(f"{context} {status}: {reason}", status_code=status)
+        raise AGRAPIError(f"{context} {status}: {reason}{body_suffix}", status_code=status)
 
     def _send_http_request(
         self,
@@ -530,7 +624,7 @@ class AGRCurationAPIClient:
         )
 
         if response.status_code != 200:
-            self._raise_for_http_status(response)
+            self._raise_for_http_status(response, request_headers=headers)
 
         try:
             payload = response.json()
@@ -566,7 +660,12 @@ class AGRCurationAPIClient:
         )
 
         if response.status_code != 200:
-            self._raise_for_http_status(response, context="GraphQL HTTP error")
+            self._raise_for_http_status(
+                response,
+                context="GraphQL HTTP error",
+                include_body=True,
+                request_headers=headers,
+            )
 
         try:
             result = response.json()

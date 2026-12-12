@@ -242,6 +242,20 @@ The pooled REST transport uses `requests.Session` with `max_retries=0`,
 `.netrc` override protection, and a bounded concurrency gate sized by
 `pool_maxsize`.
 
+#### Transport Behavior Notes for Upgrading Callers (0.18.0)
+
+- **Redirects are not followed (`allow_redirects=False`)**: 3xx responses now
+  raise `AGRAPIError` instead of forwarding credentials across redirects. Configure
+  `ATEAM_API_URL` / `APIConfig.base_url` with the canonical `https://` URL.
+- **Per-client concurrency cap (`pool_maxsize`, default `10`)**: A client-wide
+  bounded semaphore limits concurrent in-flight REST/GraphQL requests to
+  `pool_maxsize`. Excess concurrent requests wait up to `connect_timeout` (or
+  `timeout` when unset) and raise `AGRTimeoutError` if no slot frees in time;
+  increase `pool_maxsize` if a shared client needs higher concurrency.
+- **Transient Cognito token failures are retried**: Lazy Cognito authentication
+  caches the token once retrieved successfully and retries on subsequent calls
+  if an earlier fetch failed transiently.
+
 ### Working with Genes
 
 ```python
