@@ -8,15 +8,19 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 from os import environ
-from typing import List, Optional, Dict, Any, Sequence, Set, Tuple
+from typing import List, Literal, Optional, Dict, Any, Sequence, Set, Tuple
 from sqlalchemy.engine import Engine
+from sqlalchemy.engine.url import make_url
 
 from sqlalchemy import create_engine, text, bindparam
 from sqlalchemy.orm import sessionmaker, Session
 from pydantic import ValidationError
 
 from .models import (
+    ExactEntityRecord,
+    ExactOntologyTermRecord,
     Gene,
     Allele,
     AlleleGeneAssociationResult,
@@ -25,7 +29,7 @@ from .models import (
     ReferenceResult,
     VocabularyTermResult,
 )
-from .exceptions import AGRAPIError
+from .exceptions import AGRAPIError, AGRValidationError
 
 logger = logging.getLogger(__name__)
 
@@ -107,17 +111,53 @@ def _gene_type_filter_sql(so_terms: Sequence[str], include_descendants: bool) ->
 class DatabaseConfig:
     """Configuration for database connection."""
 
-    def __init__(self) -> None:
-        """Initialize database configuration from environment variables."""
+    pool_size: Optional[int] = None
+    max_overflow: Optional[int] = None
+    pool_timeout: Optional[float] = None
+    statement_timeout_ms: Optional[int] = None
+    read_only: bool = False
+
+    def __init__(
+        self,
+        *,
+        connection_url: Optional[str] = None,
+        pool_size: Optional[int] = None,
+        max_overflow: Optional[int] = None,
+        pool_timeout: Optional[float] = None,
+        statement_timeout_ms: Optional[int] = None,
+        read_only: bool = False,
+    ) -> None:
+        """Initialize database configuration from explicit options or environment variables."""
+        if pool_size is not None and pool_size < 1:
+            raise ValueError("pool_size must be >= 1")
+        if max_overflow is not None and max_overflow < 0:
+            raise ValueError("max_overflow must be >= 0")
+        if pool_timeout is not None and pool_timeout <= 0:
+            raise ValueError("pool_timeout must be > 0")
+        if statement_timeout_ms is not None and statement_timeout_ms <= 0:
+            raise ValueError("statement_timeout_ms must be > 0")
+
         self.username = environ.get("PERSISTENT_STORE_DB_USERNAME", "unknown")
         self.password = environ.get("PERSISTENT_STORE_DB_PASSWORD", "unknown")
         self.host = environ.get("PERSISTENT_STORE_DB_HOST", "localhost")
         self.port = environ.get("PERSISTENT_STORE_DB_PORT", "5432")
         self.database = environ.get("PERSISTENT_STORE_DB_NAME", "unknown")
+        self._connection_url = connection_url
+        self.pool_size = pool_size
+        self.max_overflow = max_overflow
+        self.pool_timeout = pool_timeout
+        self.statement_timeout_ms = statement_timeout_ms
+        self.read_only = read_only
 
     @property
     def connection_string(self) -> str:
         """Get SQLAlchemy connection string."""
+        if self._connection_url:
+            if self._connection_url.startswith("postgres://"):
+                return "postgresql+psycopg2://" + self._connection_url[len("postgres://"):]
+            if self._connection_url.startswith("postgresql://"):
+                return "postgresql+psycopg2://" + self._connection_url[len("postgresql://"):]
+            return self._connection_url
         return f"postgresql+psycopg2://{self.username}:{self.password}@{self.host}:{self.port}/{self.database}"
 
 
@@ -148,6 +188,7 @@ class DatabaseMethods:
         self,
         config: Optional[DatabaseConfig] = None,
         literature_es_config: Optional[LiteratureESConfig] = None,
+        engine: Optional[Engine] = None,
     ) -> None:
         """Initialize database methods.
 
@@ -156,32 +197,76 @@ class DatabaseMethods:
             literature_es_config: Literature Elasticsearch configuration used by
                 the literature reference search helpers (defaults to environment
                 variables).
+            engine: Optional caller-managed SQLAlchemy Engine (for isolated
+                read-only verification pools). When supplied, ``close()`` does
+                not dispose the caller's engine.
         """
         self.config = config or DatabaseConfig()
         self.literature_es_config = literature_es_config or LiteratureESConfig()
-        self._engine: Optional[Engine] = None
+        self._lock = threading.Lock()
+        self._engine: Optional[Engine] = engine
+        self._owns_engine: bool = engine is None
         self._session_factory: Optional[sessionmaker[Session]] = None
         self._literature_es_client: Optional[Any] = None
 
+    def _get_engine_locked(self) -> Engine:
+        """Create or return the database engine while holding ``self._lock``."""
+        if self._engine is None:
+            engine_kwargs: Dict[str, Any] = {"pool_pre_ping": True}
+            pool_size = getattr(self.config, "pool_size", None)
+            max_overflow = getattr(self.config, "max_overflow", None)
+            pool_timeout = getattr(self.config, "pool_timeout", None)
+            read_only = bool(getattr(self.config, "read_only", False))
+            statement_timeout_ms = getattr(self.config, "statement_timeout_ms", None)
+
+            if pool_size is not None:
+                engine_kwargs["pool_size"] = pool_size
+            if max_overflow is not None:
+                engine_kwargs["max_overflow"] = max_overflow
+            if pool_timeout is not None:
+                engine_kwargs["pool_timeout"] = pool_timeout
+
+            pg_options: List[str] = []
+            if read_only:
+                pg_options.append("-c default_transaction_read_only=on")
+            if statement_timeout_ms is not None:
+                pg_options.append(f"-c statement_timeout={int(statement_timeout_ms)}")
+
+            conn_url: Any = self.config.connection_string
+            if pg_options:
+                parsed = make_url(self.config.connection_string)
+                existing_opts_raw = parsed.query.get("options")
+                existing_parts: List[str] = []
+                if isinstance(existing_opts_raw, str) and existing_opts_raw.strip():
+                    existing_parts.append(existing_opts_raw.strip())
+                elif isinstance(existing_opts_raw, (list, tuple)):
+                    existing_parts.extend(str(part).strip() for part in existing_opts_raw if str(part).strip())
+                merged_options = " ".join(existing_parts + pg_options)
+                engine_kwargs["connect_args"] = {"options": merged_options}
+                if existing_parts:
+                    new_query = {k: v for k, v in parsed.query.items() if k != "options"}
+                    conn_url = parsed.set(query=new_query)
+
+            self._engine = create_engine(conn_url, **engine_kwargs)
+            self._owns_engine = True
+        return self._engine
+
     def _get_engine(self) -> Engine:
-        """Get or create database engine.
+        """Get or create database engine (thread-safe lazy initialization).
 
         Uses pool_pre_ping to detect and reconnect stale connections,
         which is important for long-running test suites over SSM tunnels.
         """
-        if self._engine is None:
-            self._engine = create_engine(
-                self.config.connection_string,
-                pool_pre_ping=True,  # Verify connection is alive before each use
-            )
-        return self._engine
+        with self._lock:
+            return self._get_engine_locked()
 
     def _get_session_factory(self) -> sessionmaker[Session]:
-        """Get or create session factory."""
-        if self._session_factory is None:
-            engine = self._get_engine()
-            self._session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
-        return self._session_factory
+        """Get or create session factory atomically with engine lookup (thread-safe)."""
+        with self._lock:
+            engine = self._get_engine_locked()
+            if self._session_factory is None:
+                self._session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+            return self._session_factory
 
     def _create_session(self) -> Session:
         """Create a new database session."""
@@ -189,35 +274,36 @@ class DatabaseMethods:
         return session_factory()
 
     def _get_literature_es_client(self) -> Any:
-        """Get or create the literature Elasticsearch client.
+        """Get or create the literature Elasticsearch client (thread-safe).
 
         Raises:
             AGRAPIError: if ``ELASTICSEARCH_HOST`` is not configured or the
                 ``opensearch-py`` package is unavailable.
         """
-        if self._literature_es_client is not None:
-            return self._literature_es_client
+        with self._lock:
+            if self._literature_es_client is not None:
+                return self._literature_es_client
 
-        cfg = self.literature_es_config
-        if not cfg.host:
-            raise AGRAPIError(
-                "Literature Elasticsearch is not configured: set ELASTICSEARCH_HOST"
+            cfg = self.literature_es_config
+            if not cfg.host:
+                raise AGRAPIError(
+                    "Literature Elasticsearch is not configured: set ELASTICSEARCH_HOST"
+                )
+            try:
+                from opensearchpy import OpenSearch
+            except ImportError as exc:
+                raise AGRAPIError(
+                    "opensearch-py package is required for literature reference search"
+                ) from exc
+
+            scheme = "https" if cfg.use_ssl else "http"
+            self._literature_es_client = OpenSearch(
+                hosts=[f"{scheme}://{cfg.host}:{cfg.port}"],
+                timeout=30,
+                max_retries=3,
+                retry_on_timeout=True,
             )
-        try:
-            from opensearchpy import OpenSearch
-        except ImportError as exc:
-            raise AGRAPIError(
-                "opensearch-py package is required for literature reference search"
-            ) from exc
-
-        scheme = "https" if cfg.use_ssl else "http"
-        self._literature_es_client = OpenSearch(
-            hosts=[f"{scheme}://{cfg.host}:{cfg.port}"],
-            timeout=30,
-            max_retries=3,
-            retry_on_timeout=True,
-        )
-        return self._literature_es_client
+            return self._literature_es_client
 
     def get_genes_by_taxon(
         self,
@@ -4267,9 +4353,305 @@ class DatabaseMethods:
 
         return DiseaseAnnotation(**annotation_data)
 
+    def get_reference_exact(
+        self,
+        curie: str,
+        *,
+        include_obsolete: bool = False,
+        include_internal: bool = False,
+    ) -> Optional[ReferenceResult]:
+        """Verify an exact AGRKB reference CURIE against ``reference.curie`` and return its integer ID.
+
+        Unlike ``get_reference()``, this never delegates to fuzzy/cross-reference
+        or short-citation searches and uses the unique ``reference_curie_index``.
+        """
+        cleaned = curie.strip()
+        if not cleaned:
+            return None
+
+        session = self._create_session()
+        try:
+            conditions = ["r.curie = :curie"]
+            if not include_obsolete:
+                conditions.append("r.obsolete = false")
+            if not include_internal:
+                conditions.append("r.internal = false")
+
+            sql = text(
+                f"""
+                SELECT r.id, r.curie, r.shortcitation, r.obsolete
+                FROM reference r
+                WHERE {' AND '.join(conditions)}
+                LIMIT 2
+                """
+            )
+            rows = session.execute(sql, {"curie": cleaned}).fetchall()
+            if len(rows) != 1:
+                return None
+            row = rows[0]
+            return ReferenceResult(
+                reference_id=int(row[0]),
+                curie=row[1],
+                short_citation=row[2],
+                cross_references=[],
+                source="curation_db",
+                obsolete=bool(row[3]),
+            )
+        except Exception as e:
+            raise AGRAPIError(f"Exact reference lookup failed for {cleaned!r}: {str(e)}") from e
+        finally:
+            session.close()
+
+    def get_literature_reference_by_curie(self, curie: str) -> Optional[ReferenceResult]:
+        """Resolve canonical literature metadata by exact ``curie.keyword`` match in Literature ES."""
+        cleaned = curie.strip()
+        if not cleaned:
+            return None
+
+        es = self._get_literature_es_client()
+        body = {
+            "size": 2,
+            "_source": ["curie", "title", "citation", "short_citation", "cross_references"],
+            "query": {"term": {"curie.keyword": cleaned.lower()}},
+        }
+        try:
+            res = es.search(index=self.literature_es_config.index, body=body)
+        except Exception as exc:
+            raise AGRAPIError(f"Exact literature reference lookup failed for {cleaned!r}: {exc}") from exc
+
+        hits = res.get("hits", {}).get("hits", [])
+        matching_sources = [
+            (hit.get("_source") or {})
+            for hit in hits
+            if isinstance((hit.get("_source") or {}).get("curie"), str)
+            and (hit.get("_source") or {})["curie"].strip().lower() == cleaned.lower()
+        ]
+        if len(matching_sources) != 1:
+            return None
+
+        source = matching_sources[0]
+        cross_refs: List[str] = []
+        for xref in source.get("cross_references") or []:
+            if isinstance(xref, dict):
+                xr_curie = xref.get("curie")
+                if xr_curie and not self._is_obsolete(xref.get("is_obsolete")):
+                    cross_refs.append(xr_curie)
+            elif isinstance(xref, str):
+                cross_refs.append(xref)
+
+        return ReferenceResult(
+            reference_id=None,
+            curie=source.get("curie"),
+            title=source.get("title"),
+            short_citation=source.get("short_citation") or source.get("citation"),
+            cross_references=cross_refs,
+            source="literature_es",
+        )
+
+    def get_ontology_term_exact(
+        self,
+        curie: str,
+        *,
+        ontology_type: Optional[str] = None,
+        namespace: Optional[str] = None,
+        subset: Optional[str] = None,
+        include_obsolete: bool = False,
+        include_internal: bool = False,
+    ) -> Optional[ExactOntologyTermRecord]:
+        """Verify an exact ontology term CURIE against ``ontologyterm.curie`` and optional constraints."""
+        cleaned = curie.strip()
+        if not cleaned:
+            return None
+
+        cleaned_ontology_type = ontology_type.strip() if ontology_type and ontology_type.strip() else None
+        cleaned_namespace = namespace.strip() if namespace and namespace.strip() else None
+        cleaned_subset = subset.strip() if subset and subset.strip() else None
+
+        session = self._create_session()
+        try:
+            conditions = ["o.curie = :curie"]
+            params: Dict[str, Any] = {"curie": cleaned}
+
+            if cleaned_ontology_type:
+                conditions.append("o.ontologytermtype = :ontology_type")
+                params["ontology_type"] = cleaned_ontology_type
+            if cleaned_namespace:
+                conditions.append("o.namespace = :namespace")
+                params["namespace"] = cleaned_namespace
+            if not include_obsolete:
+                conditions.append("o.obsolete = false")
+            if not include_internal:
+                conditions.append("o.internal = false")
+            if cleaned_subset:
+                conditions.append(
+                    "EXISTS (SELECT 1 FROM ontologyterm_subsets s "
+                    "WHERE s.ontologyterm_id = o.id AND s.subsets = :subset)"
+                )
+                params["subset"] = cleaned_subset
+
+            sql = text(
+                f"""
+                SELECT o.id, o.curie, o.name, o.ontologytermtype, o.namespace,
+                       o.abbreviation, o.obsolete, o.internal
+                FROM ontologyterm o
+                WHERE {' AND '.join(conditions)}
+                LIMIT 2
+                """
+            )
+            rows = session.execute(sql, params).fetchall()
+            if len(rows) != 1:
+                return None
+
+            row = rows[0]
+            if row[1] is None:
+                return None
+            subset_rows = session.execute(
+                text("SELECT s.subsets FROM ontologyterm_subsets s WHERE s.ontologyterm_id = :term_id ORDER BY s.subsets"),
+                {"term_id": row[0]},
+            ).fetchall()
+            subsets = [str(sr[0]) for sr in subset_rows if sr[0] is not None]
+
+            return ExactOntologyTermRecord(
+                id=int(row[0]),
+                curie=str(row[1]),
+                name=str(row[2]) if row[2] is not None else "",
+                ontology_type=str(row[3]) if row[3] is not None else "",
+                namespace=row[4],
+                abbreviation=row[5],
+                obsolete=bool(row[6]),
+                internal=bool(row[7]),
+                subsets=subsets,
+            )
+        except Exception as e:
+            raise AGRAPIError(f"Exact ontology term lookup failed for {cleaned!r}: {str(e)}") from e
+        finally:
+            session.close()
+
+    def get_entity_exact(
+        self,
+        identifier: str,
+        *,
+        entity_type: Literal["gene", "allele", "agm"],
+        secondary_identifier: Optional[str] = None,
+        taxa: Optional[Sequence[str]] = None,
+        include_obsolete: bool = False,
+        include_internal: bool = False,
+    ) -> Optional[ExactEntityRecord]:
+        """Verify an exact biological entity identifier against ``biologicalentity`` unique B-tree indexes.
+
+        When ``secondary_identifier`` is supplied (e.g., an Alliance ``AGRKB:`` CURIE alongside
+        a MOD ``primaryExternalId``), both identifiers must match the exact same persisted record;
+        disagreements return ``None``.
+        """
+        cleaned = identifier.strip()
+        if not cleaned:
+            return None
+        if entity_type not in ("gene", "allele", "agm"):
+            raise AGRValidationError(f"Unsupported entity_type for exact verification: {entity_type!r}")
+
+        subtype_config: Dict[str, Tuple[str, str, str]] = {
+            "gene": ("gene", "singlegene_id", "GeneSymbolSlotAnnotation"),
+            "allele": ("allele", "singleallele_id", "AlleleSymbolSlotAnnotation"),
+            "agm": ("affectedgenomicmodel", "singleagm_id", "AgmFullNameSlotAnnotation"),
+        }
+        subtype_table, slot_fk, slot_type = subtype_config[entity_type]
+
+        is_agrkb = bool(_AGRKB_CURIE_RE.match(cleaned))
+        id_column = "b.curie" if is_agrkb else "b.primaryexternalid"
+
+        conditions = [f"{id_column} = :identifier"]
+        params: Dict[str, Any] = {"identifier": cleaned, "slot_type": slot_type}
+
+        if not include_obsolete:
+            conditions.append("b.obsolete = false")
+        if not include_internal:
+            conditions.append("b.internal = false")
+
+        slot_visibility = "AND s.obsolete = false"
+        if not include_internal:
+            slot_visibility += " AND s.internal = false"
+
+        cleaned_taxa = [t.strip() for t in (taxa or ()) if t and t.strip()]
+        if cleaned_taxa:
+            conditions.append("t.curie IN :taxa")
+            params["taxa"] = cleaned_taxa
+
+        sql = text(
+            f"""
+            SELECT b.id, b.curie, b.primaryexternalid, b.modinternalid,
+                   b.obsolete, b.internal, t.curie AS taxon_curie,
+                   o.abbreviation AS data_provider,
+                   s.displaytext, s.formattext
+            FROM biologicalentity b
+            JOIN {subtype_table} sub ON sub.id = b.id
+            LEFT JOIN ontologyterm t ON t.id = b.taxon_id
+            LEFT JOIN organization o ON o.id = b.dataprovider_id
+            LEFT JOIN slotannotation s
+                ON s.{slot_fk} = b.id
+                AND s.slotannotationtype = :slot_type
+                {slot_visibility}
+            WHERE {' AND '.join(conditions)}
+            ORDER BY s.id ASC NULLS LAST
+            LIMIT 5
+            """
+        )
+        if cleaned_taxa:
+            sql = sql.bindparams(bindparam("taxa", expanding=True))
+
+        session = self._create_session()
+        try:
+            rows = session.execute(sql, params).fetchall()
+            if not rows:
+                return None
+
+            distinct_ids = {int(r[0]) for r in rows}
+            if len(distinct_ids) != 1:
+                return None
+
+            row = rows[0]
+            if row[1] is None or not str(row[1]).strip():
+                return None
+            record_curie = str(row[1])
+            record_primary_ext = str(row[2]) if row[2] is not None else None
+
+            if secondary_identifier and secondary_identifier.strip():
+                sec = secondary_identifier.strip()
+                expected_other = record_primary_ext if is_agrkb else record_curie
+                if expected_other != sec:
+                    return None
+
+            display_text = row[8]
+            format_text = row[9]
+            return ExactEntityRecord(
+                id=int(row[0]),
+                entity_type=entity_type,
+                curie=record_curie,
+                primary_external_id=record_primary_ext,
+                mod_internal_id=row[3],
+                symbol=display_text or format_text,
+                format_text=format_text,
+                taxon_curie=row[6],
+                data_provider=row[7],
+                obsolete=bool(row[4]),
+                internal=bool(row[5]),
+            )
+        except Exception as e:
+            raise AGRAPIError(f"Exact entity lookup failed for {cleaned!r}: {str(e)}") from e
+        finally:
+            session.close()
+
     def close(self) -> None:
-        """Close database connections."""
-        if self._engine:
-            self._engine.dispose()
-            self._engine = None
-        self._session_factory = None
+        """Close database and literature OpenSearch connections owned by this instance."""
+        with self._lock:
+            engine = self._engine if self._owns_engine else None
+            if self._owns_engine:
+                self._engine = None
+            self._session_factory = None
+            es_client = self._literature_es_client
+            self._literature_es_client = None
+        if engine is not None:
+            engine.dispose()
+        if es_client is not None:
+            close_fn = getattr(es_client, "close", None)
+            if callable(close_fn):
+                close_fn()

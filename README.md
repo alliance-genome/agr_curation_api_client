@@ -15,10 +15,9 @@ A unified Python client for Alliance of Genome Resources (AGR) curation APIs.
 - **Entity Search**: Partial matching and synonym search for genes, alleles, and other entities
 - **Ontology Search**: Comprehensive search across 45 ontology types (GO, DO, HP, and more)
 - **Disease Annotations**: Query disease associations for genes, alleles, and AGMs across all MODs
-- **Retry Logic**: Automatic retry with exponential backoff for transient failures
-- **Authentication**: Support for API key and Okta token authentication
-- **Async Support**: Built on httpx for both sync and async operations
-- **Comprehensive Error Handling**: Detailed exceptions for different error scenarios
+- **Pooled REST Transport**: Synchronous pooled `requests.Session` with configurable connect/read timeouts, pool limits, explicit `bearer`/`api_token` auth modes, and refreshable `token_provider` callbacks
+- **Typed Autocomplete & Exact Verification**: A-Team OpenSearch autocomplete methods (`client.api.autocomplete_*`) paired with single-index PostgreSQL/Literature-ES canonical verification (`client.db.get_*_exact`, `client.db.get_literature_reference_by_curie`)
+- **Comprehensive Error Handling**: Typed exceptions (`AGRAuthenticationError`, `AGRRateLimitError`, `AGRServiceUnavailableError`, `AGRTimeoutError`, `AGRConnectionError`, `AGRValidationError`, `AGRAPIError`)
 
 ## Installation
 
@@ -102,16 +101,13 @@ they require no private traces, curation credentials or production data.
 
 ## Authentication
 
-The client supports automatic Okta token generation using the same environment variables as other AGR services:
+The client supports automatic AWS Cognito bearer token generation via `agr-cognito-py`,
+explicit Bearer or A-Team `APIToken` static tokens (`APIConfig.auth_token` + `auth_mode`),
+and refreshable per-request `token_provider` callbacks.
 
-```bash
-export OKTA_DOMAIN="your-okta-domain"
-export OKTA_API_AUDIENCE="your-api-audience"
-export OKTA_CLIENT_ID="your-client-id"
-export OKTA_CLIENT_SECRET="your-client-secret"
-```
-
-With these environment variables set, the client will automatically obtain an authentication token when initialized.
+When neither `auth_token` nor `token_provider` is provided in default `"bearer"` mode,
+the client lazily retrieves a token from `agr-cognito-py` using your `COGNITO_*`
+environment variables.
 
 ## Quick Start
 
@@ -120,13 +116,14 @@ With these environment variables set, the client will automatically obtain an au
 ```python
 from agr_curation_api import AGRCurationAPIClient, APIConfig
 
-# Option 1: Automatic authentication (requires OKTA env vars)
+# Option 1: Automatic Cognito authentication (uses COGNITO_* env vars)
 client = AGRCurationAPIClient()
 
 # Option 2: Manual token configuration
 config = APIConfig(
     base_url="https://curation.alliancegenome.org/api",
-    okta_token="your-okta-token"  # Optional - will auto-retrieve if not provided
+    auth_token="your-token",  # Optional - auto-retrieved via Cognito in bearer mode
+    auth_mode="bearer",       # or "api_token" for A-Team APIToken headers
 )
 client = AGRCurationAPIClient(config)
 
@@ -136,7 +133,7 @@ with client:
     genes = client.get_genes(data_provider="WB", limit=10)
     
     for gene in genes:
-        symbol = gene.gene_symbol.get("displayText", "") if gene.gene_symbol else ""
+        symbol = (gene.geneSymbol.displayText or "") if gene.geneSymbol else ""
         print(f"{gene.curie}: {symbol}")
 ```
 
@@ -154,10 +151,96 @@ client = AGRCurationAPIClient(data_source="db")      # Database only
 client = AGRCurationAPIClient(data_source="graphql") # GraphQL only
 client = AGRCurationAPIClient(data_source="api")     # REST API only
 
-# Direct database access for advanced queries
+# Direct database or REST API access (bypasses automatic fallback)
 gene = client.db.get_gene("WB:WBGene00001234")
 allele = client.db.get_allele("WB:WBVar00001234")
+hits = client.api.autocomplete_ontology("DO", "Parkinson", limit=15)
 ```
+
+## Typed Autocomplete and Exact Verification (0.18.0+)
+
+For interactive typeahead and canonical validation, callers can use the direct
+REST and database interfaces (`client.api` and `client.db`) without triggering
+automatic cross-source fallback.
+
+### REST Autocomplete (`client.api`)
+
+- `client.api.autocomplete_ontology(ontology_endpoint, query, *, namespace=None, subset=None, include_obsolete=False, include_internal=False, limit=15)`
+  Supports all canonical A-Team ontology search endpoints (48 ontology types plus
+  short aliases such as `"DO"`, `"GO"`, `"ECO"`, `"ZECO"`, `"HP"`, `"MP"`, `"SO"`,
+  `"UBERON"`, `"CHEBI"`, `"CL"`), applies exact keyword matching for `namespace`
+  and `subset`, and verifies scope client-side.
+- `client.api.autocomplete_entities(entity_type, query, *, taxa=None, include_obsolete=False, include_internal=False, limit=15)`
+  Searches `"gene"`, `"allele"`, or `"agm"` with separate `obsolete` and `internal`
+  filters, optional taxon scoping, exact-ID tie-break reranking, and compact allele
+  bracket expansion (e.g. `crb4` -> `crb4 | crb[4]`).
+- `client.api.autocomplete_references(query, *, limit=15)`
+  Searches `literature-reference/document/search`, normalizing bare numeric PMIDs
+  and identifier prefixes to exact `.keyword` filters and excluding cross-references
+  marked obsolete when upstream metadata provides `is_obsolete`.
+
+All three methods return `List[AutocompleteHit]` and raise typed exceptions
+(`AGRAuthenticationError`, `AGRRateLimitError`, `AGRServiceUnavailableError`,
+`AGRTimeoutError`, `AGRConnectionError`, `AGRValidationError`, `AGRAPIError`)
+directly on failure.
+
+### Exact Canonical Verification (`client.db`)
+
+- `client.db.get_ontology_term_exact(curie, *, ontology_type=None, namespace=None, subset=None, include_obsolete=False, include_internal=False)`
+  Returns `Optional[ExactOntologyTermRecord]` using a direct `ontologyterm.curie = :curie`
+  lookup (and `ontologyterm_subsets` check when `subset` is supplied).
+- `client.db.get_entity_exact(identifier, *, entity_type, taxa=None, secondary_identifier=None, include_obsolete=False, include_internal=False)`
+  Returns `Optional[ExactEntityRecord]` using a single-index lookup on
+  `biologicalentity.curie` (`AGRKB:...`) or `biologicalentity.primaryexternalid`,
+  filtering internal symbol slot annotations when `include_internal=False`, and
+  verifying `secondary_identifier` agreement when provided.
+- `client.db.get_reference_exact(curie, *, include_obsolete=False, include_internal=False)`
+  Returns `Optional[ReferenceResult]` via a direct `reference.curie = :curie` lookup
+  without falling back to fuzzy search.
+- `client.db.get_literature_reference_by_curie(curie)`
+  Returns `Optional[ReferenceResult]` via an exact `curie.keyword` lookup against
+  the literature OpenSearch/Elasticsearch index (preferring `short_citation` when
+  present and excluding obsolete cross-references).
+
+### Pooled Transport, Auth Modes, and Isolated Read-Only DB Configuration
+
+```python
+from datetime import timedelta
+from agr_curation_api import AGRCurationAPIClient, APIConfig, DatabaseConfig
+
+api_config = APIConfig(
+    base_url="https://curation.alliancegenome.org/api",
+    auth_mode="bearer",  # or "api_token" for A-Team APIToken headers
+    connect_timeout=timedelta(milliseconds=500),
+    timeout=timedelta(milliseconds=1500),
+    pool_connections=10,
+    pool_maxsize=10,
+)
+db_config = DatabaseConfig(
+    connection_url="postgresql://readonly_user:pass@localhost:5432/curation",
+    pool_size=4,
+    max_overflow=0,
+    pool_timeout=0.5,
+    statement_timeout_ms=1000,
+    read_only=True,
+)
+
+with AGRCurationAPIClient(
+    config=api_config,
+    token_provider=my_token_refresher,  # optional per-request Bearer/APIToken callable
+    db_config=db_config,                # or db_engine=existing_sqlalchemy_engine
+) as client:
+    hits = client.api.autocomplete_ontology("ECO", "direct", subset="agr_eco_terms")
+    exact = client.db.get_ontology_term_exact(hits[0].locator, subset="agr_eco_terms")
+```
+
+Calling `client.close()` (or exiting the `with` block) closes the pooled HTTP
+session, the literature OpenSearch client, and any internally created SQLAlchemy
+engine (caller-supplied `db_engine` instances are never disposed by the client).
+The pooled REST transport uses `requests.Session` with `max_retries=0`,
+`allow_redirects=False`, a stateless cookie policy (cookies are never retained),
+`.netrc` override protection, and a bounded concurrency gate sized by
+`pool_maxsize`.
 
 ### Working with Genes
 
@@ -566,6 +649,8 @@ from agr_curation_api import (
     AGRAPIError,
     AGRAuthenticationError,
     AGRConnectionError,
+    AGRRateLimitError,
+    AGRServiceUnavailableError,
     AGRTimeoutError,
     AGRValidationError
 )
@@ -574,6 +659,10 @@ try:
     reference = client.get_reference("invalid-id")
 except AGRAuthenticationError:
     print("Authentication failed - check your credentials")
+except AGRRateLimitError:
+    print("Rate limited (HTTP 429) - back off and retry later")
+except AGRServiceUnavailableError:
+    print("Upstream service unavailable (HTTP 502/503/504)")
 except AGRValidationError as e:
     print(f"Invalid data: {e}")
 except AGRTimeoutError:
@@ -590,23 +679,29 @@ except AGRAPIError as e:
 
 The `APIConfig` class supports the following options:
 
-- `base_url`: Base URL for the A-Team Curation API (default: "https://curation.alliancegenome.org/api")
-- `okta_token`: Okta bearer token for authentication (auto-retrieved if not provided)
-- `timeout`: Request timeout in seconds (default: 30)
-- `max_retries`: Maximum retry attempts (default: 3)
-- `retry_delay`: Initial delay between retries in seconds (default: 1)
+- `base_url`: Base URL for the A-Team Curation API (default: `ATEAM_API_URL` env var or `"https://curation.alliancegenome.org/api"`)
+- `auth_token`: Authentication token (Bearer JWT or A-Team APIToken; `repr=False`; Cognito auto-retrieval is used in `bearer` mode when neither `auth_token` nor `token_provider` is supplied)
+- `auth_mode`: `"bearer"` (default, sends `Authorization: Bearer <token>`) or `"api_token"` (sends `Authorization: APIToken <token>`)
+- `timeout`: Read/request timeout as a `timedelta` (default: 30s)
+- `connect_timeout`: Optional TCP/TLS connect timeout as a `timedelta` (defaults to `timeout` when unset)
+- `pool_connections`: Maximum HTTP connection pools to cache (default: 10)
+- `pool_maxsize`: Maximum connections kept open per HTTP pool and maximum concurrent in-flight REST requests (default: 10)
+- `max_retries`: Legacy configuration field kept for backwards compatibility (default: 3; the pooled REST adapter sets `max_retries=0` so callers control retry policy)
+- `retry_delay`: Legacy configuration field kept for backwards compatibility (default: 1s)
 - `verify_ssl`: Whether to verify SSL certificates (default: True)
-- `headers`: Additional headers to include in requests
+- `headers`: Additional headers to include in requests (`repr=False`)
+
+`DatabaseConfig` additionally accepts optional `connection_url`, `pool_size` (default: 5),
+`max_overflow` (default: 10), `pool_timeout` (default: 30.0s), `statement_timeout_ms`
+(optional), and `read_only` (default: `False`, sets `default_transaction_read_only=on`).
 
 ### Environment Variables
 
 The client uses the following environment variables for configuration:
 
-- `ATEAM_API`: Override the default A-Team API URL (default: uses production curation API)
-- `OKTA_DOMAIN`: Your Okta domain (required for automatic authentication)
-- `OKTA_API_AUDIENCE`: Your API audience (required for automatic authentication)
-- `OKTA_CLIENT_ID`: Your Okta client ID (required for automatic authentication)
-- `OKTA_CLIENT_SECRET`: Your Okta client secret (required for automatic authentication)
+- `ATEAM_API_URL`: Override the default A-Team API URL (default: `"https://curation.alliancegenome.org/api"`)
+- `PERSISTENT_STORE_DB_*`: PostgreSQL connection settings when `DatabaseConfig.connection_url` is not provided (`PERSISTENT_STORE_DB_HOST`, `PERSISTENT_STORE_DB_PORT`, `PERSISTENT_STORE_DB_NAME`, `PERSISTENT_STORE_DB_USERNAME`, `PERSISTENT_STORE_DB_PASSWORD`)
+- Cognito credentials used by `agr-cognito-py` when automatic Bearer authentication is enabled (`COGNITO_*`)
 
 ### Literature Reference Search
 

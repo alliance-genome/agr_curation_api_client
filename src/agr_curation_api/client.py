@@ -6,21 +6,33 @@ This refactored client supports three data access methods:
 - Database (db): Direct database queries via SQL
 """
 
-import json
 import logging
-import urllib.request
+import socket
+import threading
 from datetime import datetime, timezone
 from enum import Enum
+from http.cookiejar import DefaultCookiePolicy
 from types import TracebackType
-from typing import Optional, Dict, Any, List, Sequence, Union, Type, Callable
+from typing import Optional, Dict, Any, List, Sequence, Set, Tuple, Union, Type, Callable
+
+import requests
+from requests.adapters import HTTPAdapter
+from requests.auth import AuthBase
+from sqlalchemy.engine import Engine
+from urllib3.exceptions import TimeoutError as Urllib3TimeoutError
 
 from agr_cognito_py import get_authentication_token, generate_headers
 
 from .api_methods import APIMethods
-from .db_methods import DatabaseMethods, DatabaseConfig
+from .db_methods import DatabaseMethods, DatabaseConfig, LiteratureESConfig
 from .exceptions import (
     AGRAPIError,
     AGRAuthenticationError,
+    AGRConnectionError,
+    AGRRateLimitError,
+    AGRServiceUnavailableError,
+    AGRTimeoutError,
+    AGRValidationError,
 )
 from .graphql_methods import GraphQLMethods
 from .models import (
@@ -39,6 +51,51 @@ from .models import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class _NoNetrcAuth(AuthBase):
+    """Preserve explicit Authorization headers and prevent requests from overriding them via .netrc."""
+
+    def __call__(self, request: requests.PreparedRequest) -> requests.PreparedRequest:
+        return request
+
+
+class _RejectAllCookiesPolicy(DefaultCookiePolicy):
+    """Keep the shared pooled requests.Session stateless (never retain Set-Cookie headers)."""
+
+    def set_ok(self, cookie: Any, request: Any) -> bool:
+        return False
+
+
+def _validate_auth_token(token: str) -> str:
+    """Reject malformed tokens containing control characters before building HTTP headers."""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in token):
+        raise AGRAuthenticationError("Invalid authentication token format")
+    cleaned = token.strip()
+    if not cleaned:
+        raise AGRAuthenticationError("Authentication token must not be blank")
+    return cleaned
+
+
+def _is_timeout_exception(exc: BaseException) -> bool:
+    """Return True if exc or any wrapped cause/arg represents a socket or urllib3 timeout."""
+    seen: Set[int] = set()
+    stack: List[BaseException] = [exc]
+    while stack:
+        current = stack.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, (requests.Timeout, TimeoutError, socket.timeout, Urllib3TimeoutError)):
+            return True
+        if current.__cause__ is not None:
+            stack.append(current.__cause__)
+        if current.__context__ is not None:
+            stack.append(current.__context__)
+        for arg in current.args:
+            if isinstance(arg, BaseException):
+                stack.append(arg)
+    return False
 
 
 class DataSource(str, Enum):
@@ -81,7 +138,13 @@ class AGRCurationAPIClient:
     """
 
     def __init__(
-        self, config: Union[APIConfig, Dict[str, Any], None] = None, data_source: Union[DataSource, str, None] = None
+        self,
+        config: Union[APIConfig, Dict[str, Any], None] = None,
+        data_source: Union[DataSource, str, None] = None,
+        token_provider: Optional[Callable[[], Optional[str]]] = None,
+        db_config: Optional[DatabaseConfig] = None,
+        db_engine: Optional[Engine] = None,
+        literature_es_config: Optional[LiteratureESConfig] = None,
     ):
         """Initialize the API client.
 
@@ -89,6 +152,11 @@ class AGRCurationAPIClient:
             config: API configuration object, dictionary, or None for defaults
             data_source: Primary data source ('api', 'graphql', or 'db').
                 If None, each call will try db -> graphql -> api with automatic fallback.
+            token_provider: Optional callable returning a fresh auth token for REST/GraphQL
+                requests (e.g. a refreshable M2M Cognito token supplier).
+            db_config: Optional explicit DatabaseConfig for isolated database access.
+            db_engine: Optional caller-managed SQLAlchemy Engine for DatabaseMethods.
+            literature_es_config: Optional LiteratureESConfig for literature ES queries.
         """
         if config is None:
             config = APIConfig()  # type: ignore[call-arg]
@@ -96,15 +164,22 @@ class AGRCurationAPIClient:
             config = APIConfig(**config)
 
         self.config = config
-        self.base_url = str(self.config.base_url)
+        self.base_url = str(self.config.base_url).rstrip("/")
+        self._token_provider = token_provider
+        self._db_config = db_config
+        self._db_engine = db_engine
+        self._literature_es_config = literature_es_config
 
-        # Authentication token is lazily initialized when needed
+        # Authentication token and HTTP session are lazily initialized under _lock
+        self._lock = threading.Lock()
         self._auth_token_initialized = False
+        self._http_session: Optional[requests.Session] = None
+        self._http_semaphore = threading.BoundedSemaphore(self.config.pool_maxsize)
 
         # Initialize data access modules
         self._api_methods = APIMethods(self._make_request)
         self._graphql_methods = GraphQLMethods(self._make_graphql_request)
-        self._db_methods = None  # Lazy initialization
+        self._db_methods: Optional[DatabaseMethods] = None  # Lazy initialization
 
         # Store data source preference (None means auto-fallback per call)
         if data_source is not None:
@@ -113,26 +188,81 @@ class AGRCurationAPIClient:
                 data_source = DataSource(data_source.lower())
         self.data_source = data_source
 
+    @property
+    def api(self) -> APIMethods:
+        """Direct access to REST API methods (bypasses automatic data-source fallback)."""
+        return self._api_methods
+
+    @property
+    def db(self) -> DatabaseMethods:
+        """Direct access to database methods (bypasses automatic data-source fallback)."""
+        return self._get_db_methods()
+
+    def _get_http_session(self) -> requests.Session:
+        """Get or create a stateless pooled requests.Session with zero implicit adapter retries."""
+        with self._lock:
+            if self._http_session is None:
+                session = requests.Session()
+                session.cookies.set_policy(_RejectAllCookiesPolicy())
+                adapter = HTTPAdapter(
+                    pool_connections=self.config.pool_connections,
+                    pool_maxsize=self.config.pool_maxsize,
+                    max_retries=0,
+                )
+                session.mount("https://", adapter)
+                session.mount("http://", adapter)
+                self._http_session = session
+            return self._http_session
+
+    def _request_timeout(self) -> Tuple[float, float]:
+        """Return (connect_timeout, read_timeout) in seconds."""
+        read_seconds = float(self.config.timeout.total_seconds())
+        connect_seconds = (
+            float(self.config.connect_timeout.total_seconds())
+            if self.config.connect_timeout is not None
+            else read_seconds
+        )
+        return (connect_seconds, read_seconds)
+
     def _get_db_methods(self) -> DatabaseMethods:
-        """Get or create database methods instance (lazy initialization)."""
-        if self._db_methods is None:
-            self._db_methods = DatabaseMethods(DatabaseConfig())  # type: ignore[assignment]
-        return self._db_methods  # type: ignore[return-value]
+        """Get or create database methods instance (thread-safe lazy initialization)."""
+        with self._lock:
+            if self._db_methods is None:
+                self._db_methods = DatabaseMethods(
+                    config=self._db_config or DatabaseConfig(),
+                    literature_es_config=self._literature_es_config,
+                    engine=self._db_engine,
+                )
+            return self._db_methods
 
     def _get_auth_token(self) -> Optional[str]:
-        """Get OKTA token, initializing lazily if needed.
+        """Get authentication token, initializing lazily if needed.
 
-        This method only fetches the token when first needed for API/GraphQL calls,
-        allowing DB-only usage without OKTA credentials.
+        When a ``token_provider`` is configured, calls it on every request so
+        callers can refresh short-lived OAuth tokens cleanly. When ``auth_mode``
+        is ``"api_token"``, uses only ``config.auth_token`` (or ``token_provider``)
+        and never falls back to Cognito admin credentials.
         """
-        if not self._auth_token_initialized:
-            if not self.config.auth_token:
-                try:
-                    self.config.auth_token = get_authentication_token()
-                except Exception as e:
-                    logger.warning(f"Failed to get OKTA token: {e}. API/GraphQL calls may fail.")
-            self.auth_token_initialized = True
-        return self.config.auth_token
+        if self._token_provider is not None:
+            try:
+                return self._token_provider()
+            except Exception as exc:
+                raise AGRAuthenticationError(
+                    f"Authentication token provider failed ({type(exc).__name__})"
+                ) from None
+
+        if self.config.auth_mode == "api_token":
+            return self.config.auth_token
+
+        with self._lock:
+            if not self._auth_token_initialized:
+                if not self.config.auth_token:
+                    try:
+                        self.config.auth_token = get_authentication_token()
+                    except Exception as e:
+                        logger.warning(f"Failed to get authentication token ({type(e).__name__}). API/GraphQL calls may fail.")
+                self._auth_token_initialized = True
+            return self.config.auth_token
 
     def _execute_with_fallback(
         self,
@@ -219,12 +349,34 @@ class AGRCurationAPIClient:
         raise AGRAPIError(error_msg)
 
     def _get_headers(self) -> Dict[str, str]:
-        """Get headers with authentication token (lazily initialized)."""
+        """Get headers with validated authentication token (lazily initialized)."""
+        headers: Dict[str, str] = {"Content-Type": "application/json", "Accept": "application/json"}
+        if self.config.headers:
+            for key, value in self.config.headers.items():
+                if any(ord(ch) < 32 or ord(ch) == 127 for ch in str(key)) or any(
+                    ord(ch) < 32 or ord(ch) == 127 for ch in str(value)
+                ):
+                    raise AGRValidationError("Invalid control character in configured HTTP header")
+                headers[key] = value
         token = self._get_auth_token()
-        if token:
-            headers = generate_headers(token)
-            return dict(headers)
-        return {"Content-Type": "application/json", "Accept": "application/json"}
+        if token is not None:
+            validated_token = _validate_auth_token(token)
+            if self.config.auth_mode == "api_token":
+                headers["Authorization"] = f"APIToken {validated_token}"
+            else:
+                headers.update(dict(generate_headers(validated_token)))
+        return headers
+
+    def close(self) -> None:
+        """Close pooled HTTP and database resources owned by this client."""
+        with self._lock:
+            session = self._http_session
+            self._http_session = None
+            db_methods = self._db_methods
+        if session is not None:
+            session.close()
+        if db_methods is not None:
+            db_methods.close()
 
     def __enter__(self) -> "AGRCurationAPIClient":
         """Context manager entry."""
@@ -234,8 +386,7 @@ class AGRCurationAPIClient:
         self, exc_type: Optional[Type[BaseException]], exc_val: Optional[BaseException], exc_tb: Optional[TracebackType]
     ) -> None:
         """Context manager exit."""
-        if self._db_methods:
-            self._db_methods.close()
+        self.close()
 
     def _apply_data_provider_filter(
         self, req_data: Dict[str, Any], data_provider: Optional[str], field_name: str = "dataProvider.abbreviation"
@@ -307,38 +458,96 @@ class AGRCurationAPIClient:
 
         return filtered
 
+    def _raise_for_http_status(self, response: requests.Response, context: str = "HTTP error") -> None:
+        """Map non-200 HTTP responses to typed AGRAPIError subclasses."""
+        status = response.status_code
+        reason = response.reason or "Unknown"
+        if status == 401:
+            raise AGRAuthenticationError("Authentication failed", status_code=401)
+        if status == 403:
+            raise AGRAuthenticationError("Authorization failed", status_code=403)
+        if status == 429:
+            raise AGRRateLimitError(f"Rate limit exceeded (HTTP 429: {reason})", status_code=429)
+        if status in (502, 503, 504):
+            raise AGRServiceUnavailableError(
+                f"Upstream service unavailable (HTTP {status}: {reason})",
+                status_code=status,
+            )
+        raise AGRAPIError(f"{context} {status}: {reason}", status_code=status)
+
+    def _send_http_request(
+        self,
+        method: str,
+        url: str,
+        headers: Dict[str, str],
+        json_body: Optional[Dict[str, Any]],
+        error_prefix: str,
+    ) -> requests.Response:
+        """Execute a bounded, non-redirecting pooled HTTP request with sanitized error mapping."""
+        connect_timeout, read_timeout = self._request_timeout()
+        acquired = self._http_semaphore.acquire(timeout=connect_timeout)
+        if not acquired:
+            raise AGRTimeoutError(f"{error_prefix} timed out waiting for an available HTTP connection")
+        try:
+            session = self._get_http_session()
+            try:
+                return session.request(
+                    method=method,
+                    url=url,
+                    headers=headers,
+                    json=json_body,
+                    timeout=(connect_timeout, read_timeout),
+                    verify=self.config.verify_ssl,
+                    allow_redirects=False,
+                    auth=_NoNetrcAuth(),
+                )
+            except requests.RequestException as exc:
+                if _is_timeout_exception(exc):
+                    raise AGRTimeoutError(f"{error_prefix} timed out ({type(exc).__name__})") from None
+                if isinstance(exc, requests.ConnectionError):
+                    raise AGRConnectionError(f"{error_prefix} connection failed ({type(exc).__name__})") from None
+                raise AGRAPIError(f"{error_prefix} failed ({type(exc).__name__})") from None
+        finally:
+            self._http_semaphore.release()
+
     def _make_request(
         self,
         method: str,
         endpoint: str,
         data: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Make a request to the A-Team API."""
+        """Make a pooled HTTP request to the A-Team API with explicit timeouts."""
         url = f"{self.base_url}/{endpoint.lstrip('/')}"
         headers = self._get_headers()
+        http_method = method.upper()
+
+        response = self._send_http_request(
+            method=http_method,
+            url=url,
+            headers=headers,
+            json_body=(data or {}) if http_method != "GET" else None,
+            error_prefix="Request",
+        )
+
+        if response.status_code != 200:
+            self._raise_for_http_status(response)
 
         try:
-            if method.upper() == "GET":
-                request = urllib.request.Request(url=url, headers=headers)
-            else:
-                request_data = json.dumps(data or {}).encode("utf-8")
-                request = urllib.request.Request(url=url, method=method.upper(), headers=headers, data=request_data)
+            payload = response.json()
+        except ValueError as exc:
+            raise AGRValidationError(
+                f"Invalid JSON response from API ({type(exc).__name__})",
+                status_code=response.status_code,
+            ) from None
 
-            with urllib.request.urlopen(request) as response:
-                if response.getcode() == 200:
-                    logger.debug("Request successful")
-                    res = response.read().decode("utf-8")
-                    return dict(json.loads(res))
-                else:
-                    raise AGRAPIError(f"Request failed with status: {response.getcode()}")
+        if not isinstance(payload, dict):
+            raise AGRValidationError(
+                f"Expected JSON object from API, got {type(payload).__name__}",
+                status_code=response.status_code,
+            )
 
-        except urllib.error.HTTPError as e:
-            if e.code == 401:
-                raise AGRAuthenticationError("Authentication failed")
-            else:
-                raise AGRAPIError(f"HTTP error {e.code}: {e.reason}")
-        except Exception as e:
-            raise AGRAPIError(f"Request failed: {str(e)}")
+        logger.debug("Request successful")
+        return dict(payload)
 
     def _make_graphql_request(self, query: str) -> Dict[str, Any]:
         """Make a GraphQL request to the AGR Curation API."""
@@ -348,36 +557,37 @@ class AGRCurationAPIClient:
         headers = self._get_headers()
         headers["Content-Type"] = "application/json"
 
-        request_body = {"query": query}
+        response = self._send_http_request(
+            method="POST",
+            url=url,
+            headers=headers,
+            json_body={"query": query},
+            error_prefix="GraphQL request",
+        )
+
+        if response.status_code != 200:
+            self._raise_for_http_status(response, context="GraphQL HTTP error")
 
         try:
-            request_data = json.dumps(request_body).encode("utf-8")
-            request = urllib.request.Request(url=url, method="POST", headers=headers, data=request_data)
+            result = response.json()
+        except ValueError as exc:
+            raise AGRValidationError(
+                f"Invalid JSON response from GraphQL ({type(exc).__name__})",
+                status_code=response.status_code,
+            ) from None
 
-            with urllib.request.urlopen(request) as response:
-                if response.getcode() == 200:
-                    logger.debug("GraphQL request successful")
-                    res = response.read().decode("utf-8")
-                    result = json.loads(res)
+        if not isinstance(result, dict):
+            raise AGRValidationError(
+                f"Expected JSON object from GraphQL, got {type(result).__name__}",
+                status_code=response.status_code,
+            )
 
-                    if "errors" in result:
-                        error_messages = [err.get("message", str(err)) for err in result["errors"]]
-                        raise AGRAPIError(f"GraphQL errors: {'; '.join(error_messages)}")
+        if "errors" in result:
+            error_messages = [err.get("message", str(err)) for err in result["errors"]]
+            raise AGRAPIError(f"GraphQL errors: {'; '.join(error_messages)}")
 
-                    return result.get("data", {})  # type: ignore[return-value,no-any-return]
-                else:
-                    raise AGRAPIError(f"GraphQL request failed with status: {response.getcode()}")
-
-        except urllib.error.HTTPError as e:
-            if e.code == 401:
-                raise AGRAuthenticationError("Authentication failed")
-            else:
-                error_body = e.read().decode("utf-8") if e.fp else ""
-                raise AGRAPIError(f"HTTP error {e.code}: {e.reason}. {error_body}")
-        except AGRAPIError:
-            raise
-        except Exception as e:
-            raise AGRAPIError(f"GraphQL request failed: {str(e)}")
+        logger.debug("GraphQL request successful")
+        return result.get("data", {})  # type: ignore[return-value,no-any-return]
 
     # Gene methods with data source routing
     def get_genes(
