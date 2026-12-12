@@ -4,12 +4,14 @@ This module contains methods that interact with the AGR Curation REST API endpoi
 """
 
 import logging
+import re
 from datetime import datetime
-from typing import Optional, Dict, Any, List, Union, Callable
+from typing import Optional, Dict, Any, List, Literal, Sequence, Tuple, Union, Callable
 
 from pydantic import ValidationError
 
 from .models import (
+    AutocompleteHit,
     Gene,
     NCBITaxonTerm,
     OntologyTerm,
@@ -21,6 +23,207 @@ from .models import (
 from .exceptions import AGRValidationError
 
 logger = logging.getLogger(__name__)
+
+# Canonical A-Team OpenSearch ontology endpoints (all 48 endpoints from agr_curation Endpoints.js).
+ONTOLOGY_AUTOCOMPLETE_ENDPOINTS: Dict[str, str] = {
+    "anatomicalterm": "anatomicalterm",
+    "apoterm": "apoterm",
+    "apo": "apoterm",
+    "atpterm": "atpterm",
+    "atp": "atpterm",
+    "bspoterm": "bspoterm",
+    "bspo": "bspoterm",
+    "btoterm": "btoterm",
+    "bto": "btoterm",
+    "chebiterm": "chebiterm",
+    "chebi": "chebiterm",
+    "chemicalterm": "chemicalterm",
+    "clterm": "clterm",
+    "cl": "clterm",
+    "cmoterm": "cmoterm",
+    "cmo": "cmoterm",
+    "daoterm": "daoterm",
+    "dao": "daoterm",
+    "fbbt": "daoterm",
+    "doterm": "doterm",
+    "do": "doterm",
+    "doid": "doterm",
+    "ecoterm": "ecoterm",
+    "eco": "ecoterm",
+    "emapaterm": "emapaterm",
+    "emapa": "emapaterm",
+    "experimentalconditionontologyterm": "experimentalconditionontologyterm",
+    "fbcvterm": "fbcvterm",
+    "fbcv": "fbcvterm",
+    "fbdvterm": "fbdvterm",
+    "fbdv": "fbdvterm",
+    "genoterm": "genoterm",
+    "geno": "genoterm",
+    "goterm": "goterm",
+    "go": "goterm",
+    "hpterm": "hpterm",
+    "hp": "hpterm",
+    "materm": "materm",
+    "ma": "materm",
+    "miterm": "miterm",
+    "mi": "miterm",
+    "mmoterm": "mmoterm",
+    "mmo": "mmoterm",
+    "mmusdvterm": "mmusdvterm",
+    "mmusdv": "mmusdvterm",
+    "modterm": "modterm",
+    "mod": "modterm",
+    "mpathterm": "mpathterm",
+    "mpath": "mpathterm",
+    "mpterm": "mpterm",
+    "mp": "mpterm",
+    "ncbitaxonterm": "ncbitaxonterm",
+    "ncbitaxon": "ncbitaxonterm",
+    "obiterm": "obiterm",
+    "obi": "obiterm",
+    "patoterm": "patoterm",
+    "pato": "patoterm",
+    "phenotypeterm": "phenotypeterm",
+    "pwterm": "pwterm",
+    "pw": "pwterm",
+    "roterm": "roterm",
+    "ro": "roterm",
+    "rsterm": "rsterm",
+    "rs": "rsterm",
+    "soterm": "soterm",
+    "so": "soterm",
+    "uberonterm": "uberonterm",
+    "uberon": "uberonterm",
+    "vtterm": "vtterm",
+    "vt": "vtterm",
+    "wbbtterm": "wbbtterm",
+    "wbbt": "wbbtterm",
+    "wblsterm": "wblsterm",
+    "wbls": "wblsterm",
+    "wbphenotypeterm": "wbphenotypeterm",
+    "wbphenotype": "wbphenotypeterm",
+    "xbaterm": "xbaterm",
+    "xba": "xbaterm",
+    "xbedterm": "xbedterm",
+    "xbed": "xbedterm",
+    "xbsterm": "xbsterm",
+    "xbs": "xbsterm",
+    "xcoterm": "xcoterm",
+    "xco": "xcoterm",
+    "xpoterm": "xpoterm",
+    "xpo": "xpoterm",
+    "xsmoterm": "xsmoterm",
+    "xsmo": "xsmoterm",
+    "zecoterm": "zecoterm",
+    "zeco": "zecoterm",
+    "zfaterm": "zfaterm",
+    "zfa": "zfaterm",
+    "zfsterm": "zfsterm",
+    "zfs": "zfsterm",
+}
+
+ONTOLOGY_AUTOCOMPLETE_FIELDS: Tuple[str, ...] = (
+    "curie",
+    "name",
+    "crossReferences.displayName",
+    "crossReferences.referencedCurie",
+    "secondaryIdentifiers",
+    "synonyms.name",
+)
+ECO_AUTOCOMPLETE_FIELDS: Tuple[str, ...] = ("curie", "name", "abbreviation")
+BIOLOGICAL_ENTITY_AUTOCOMPLETE_FIELDS: Tuple[str, ...] = (
+    "curie",
+    "primaryExternalId",
+    "modInternalId",
+    "crossReferences.displayName",
+    "crossReferences.resourceDescriptorPage.name",
+    "crossReferences.referencedCurie",
+    "name",
+    "symbol",
+    "synonyms",
+    "secondaryIds",
+)
+GENE_AUTOCOMPLETE_FIELDS: Tuple[str, ...] = BIOLOGICAL_ENTITY_AUTOCOMPLETE_FIELDS + ("geneSystematicName.formatText",)
+LITERATURE_REFERENCE_AUTOCOMPLETE_FIELDS: Tuple[str, ...] = (
+    "title",
+    "citation",
+    "short_citation",
+    "curie",
+    "cross_references.curie",
+    "cross_references.name",
+)
+
+_COMPACT_ALLELE_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*[A-Za-z])(\d+)$")
+_REFERENCE_ID_RE = re.compile(
+    r"^(?:AGRKB|AGR|PMID|PMCID|DOI|FB|MGI|RGD|SGD|WB|WORMBASE|ZFIN|XB|XENBASE):\S+$",
+    re.IGNORECASE,
+)
+_AGRKB_PREFIX_RE = re.compile(r"^AGR(?:KB)?:", re.IGNORECASE)
+_DIGITS_ONLY_RE = re.compile(r"^\d{5,10}$")
+
+
+def _is_obsolete_flag(value: Any) -> bool:
+    """Coerce bool or string ``'true'`` obsolete flags consistently with ES mappings."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return False
+
+
+def _trimmed_str(value: Any) -> Optional[str]:
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned or None
+    return None
+
+
+def _resolve_ontology_endpoint(ontology_endpoint: str) -> str:
+    key = ontology_endpoint.strip().lower()
+    endpoint = ONTOLOGY_AUTOCOMPLETE_ENDPOINTS.get(key)
+    if endpoint is None:
+        raise AGRValidationError(f"Unsupported ontology autocomplete endpoint: {ontology_endpoint!r}")
+    return endpoint
+
+
+def _expand_compact_allele_query(query: str) -> str:
+    """Expand compact allele symbols (e.g. ``crb4``) to ``crb4 | crb[4]``."""
+    match = _COMPACT_ALLELE_RE.match(query)
+    if not match:
+        return query
+    stem, suffix = match.groups()
+    return f"{query} | {stem}[{suffix}]"
+
+
+def _build_autocomplete_field_group(query: str, fields: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+    return {
+        field: {
+            "queryString": query,
+            "tokenOperator": "AND",
+            "useKeywordFields": True,
+        }
+        for field in fields
+    }
+
+
+def _rerank_exact_autocomplete_hits(hits: List[AutocompleteHit], query: str) -> List[AutocompleteHit]:
+    """Deterministically promote exact identifier/label matches ahead of upstream relevance order."""
+    needle = query.strip().casefold()
+    if not needle or len(hits) <= 1:
+        return hits
+
+    def _tier(hit: AutocompleteHit) -> int:
+        if hit.locator.casefold() == needle:
+            return 0
+        if hit.secondary_locator and hit.secondary_locator.casefold() == needle:
+            return 0
+        if hit.identifier and hit.identifier.casefold() == needle:
+            return 0
+        if hit.label.casefold() == needle:
+            return 1
+        return 2
+
+    return sorted(hits, key=_tier)
 
 
 class APIMethods:
@@ -598,3 +801,308 @@ class APIMethods:
             return APIResponse(**response_data)
         except ValidationError as e:
             raise AGRValidationError(f"Invalid API response: {str(e)}")
+
+    # Typed OpenSearch autocomplete methods
+    def autocomplete_ontology(
+        self,
+        ontology_endpoint: str,
+        query: str,
+        *,
+        limit: int = 15,
+        namespace: Optional[str] = None,
+        subset: Optional[str] = None,
+        include_obsolete: bool = False,
+        include_internal: bool = False,
+    ) -> List[AutocompleteHit]:
+        """Search an A-Team OpenSearch ontology endpoint for autocomplete suggestions.
+
+        Rejects blank queries locally so an empty ``searchFilters`` payload never
+        triggers an unbounded OpenSearch ``matchAll`` query. Structural filters
+        (namespace, subset, obsolete, internal) use exact keyword ``matchQuery``
+        predicates and are also verified on returned items.
+        """
+        cleaned = query.strip()
+        if not cleaned:
+            return []
+        if limit < 1:
+            raise AGRValidationError("limit must be >= 1")
+
+        endpoint = _resolve_ontology_endpoint(ontology_endpoint)
+        fields = ECO_AUTOCOMPLETE_FIELDS if endpoint == "ecoterm" else ONTOLOGY_AUTOCOMPLETE_FIELDS
+        cleaned_namespace = _trimmed_str(namespace)
+        cleaned_subset = _trimmed_str(subset)
+
+        search_filters: Dict[str, Any] = {
+            "queryFilter": _build_autocomplete_field_group(cleaned, fields),
+        }
+        if not include_obsolete:
+            search_filters["obsoleteFilter"] = {"obsolete": {"queryString": False}}
+        if not include_internal:
+            search_filters["internalFilter"] = {"internal": {"queryString": False}}
+        if cleaned_namespace:
+            search_filters["namespaceFilter"] = {
+                "namespace": {
+                    "queryString": cleaned_namespace,
+                    "tokenOperator": "AND",
+                    "queryType": "matchQuery",
+                    "useKeywordFields": True,
+                }
+            }
+        if cleaned_subset:
+            search_filters["subsetFilter"] = {
+                "subsets": {
+                    "queryString": cleaned_subset,
+                    "tokenOperator": "AND",
+                    "queryType": "matchQuery",
+                    "useKeywordFields": True,
+                }
+            }
+
+        response = self.search_entities(endpoint, {"searchFilters": search_filters}, limit=limit, page=0)
+        hits: List[AutocompleteHit] = []
+        for item in response.results or []:
+            curie = _trimmed_str(item.get("curie"))
+            if not curie:
+                continue
+            item_obsolete = _is_obsolete_flag(item.get("obsolete"))
+            item_internal = _is_obsolete_flag(item.get("internal"))
+            if not include_obsolete and item_obsolete:
+                continue
+            if not include_internal and item_internal:
+                continue
+            item_namespace = _trimmed_str(item.get("namespace"))
+            if cleaned_namespace and (item_namespace is None or item_namespace.casefold() != cleaned_namespace.casefold()):
+                continue
+
+            raw_subsets = item.get("subsets") or []
+            subsets = [s.strip() for s in raw_subsets if isinstance(s, str) and s.strip()]
+            if cleaned_subset and not any(s.casefold() == cleaned_subset.casefold() for s in subsets):
+                continue
+
+            label = _trimmed_str(item.get("name")) or curie
+            raw_synonyms = item.get("synonyms") or []
+            synonyms = [
+                syn["name"].strip()
+                for syn in raw_synonyms
+                if isinstance(syn, dict) and isinstance(syn.get("name"), str) and syn["name"].strip()
+            ]
+            hits.append(
+                AutocompleteHit(
+                    locator=curie,
+                    label=label,
+                    identifier=curie,
+                    entity_type=endpoint,
+                    namespace=item_namespace,
+                    subsets=subsets,
+                    synonyms=synonyms,
+                    details={
+                        "abbreviation": item.get("abbreviation"),
+                        "definition": item.get("definition"),
+                        "obsolete": item_obsolete,
+                        "internal": item_internal,
+                    },
+                )
+            )
+        return _rerank_exact_autocomplete_hits(hits, cleaned)
+
+    def autocomplete_entities(
+        self,
+        entity_type: Literal["gene", "allele", "agm"],
+        query: str,
+        *,
+        limit: int = 15,
+        taxa: Optional[Sequence[str]] = None,
+        include_obsolete: bool = False,
+        include_internal: bool = False,
+        expand_compact_allele: bool = True,
+    ) -> List[AutocompleteHit]:
+        """Search A-Team OpenSearch ``gene``, ``allele``, or ``agm`` endpoints for autocomplete."""
+        cleaned = query.strip()
+        if not cleaned:
+            return []
+        if limit < 1:
+            raise AGRValidationError("limit must be >= 1")
+        if entity_type not in ("gene", "allele", "agm"):
+            raise AGRValidationError(f"Unsupported entity_type for autocomplete: {entity_type!r}")
+
+        search_query = (
+            _expand_compact_allele_query(cleaned)
+            if entity_type == "allele" and expand_compact_allele
+            else cleaned
+        )
+        fields = GENE_AUTOCOMPLETE_FIELDS if entity_type == "gene" else BIOLOGICAL_ENTITY_AUTOCOMPLETE_FIELDS
+
+        search_filters: Dict[str, Any] = {
+            "queryFilter": _build_autocomplete_field_group(search_query, fields),
+        }
+        if not include_obsolete:
+            search_filters["obsoleteFilter"] = {"obsolete": {"queryString": False}}
+        if not include_internal:
+            # Separate filter group so obsolete=false AND internal=false (never OR'd).
+            search_filters["internalFilter"] = {"internal": {"queryString": False}}
+        cleaned_taxa = [t.strip() for t in (taxa or ()) if t and t.strip()]
+        allowed_taxa_lower = {t.casefold() for t in cleaned_taxa}
+        if cleaned_taxa:
+            species_clause: Dict[str, Any] = {
+                "queryString": " ".join(cleaned_taxa),
+                "tokenOperator": "OR",
+                "useKeywordFields": True,
+            }
+            # BaseSQLDAO's matchQuery ignores tokenOperator and matches the whole string against
+            # the keyword field, so use matchQuery for single-taxon exact lookup and simpleQueryString
+            # OR + client-side taxon verification for multi-taxon queries.
+            if len(cleaned_taxa) == 1:
+                species_clause["queryType"] = "matchQuery"
+            search_filters["speciesFilter"] = {"taxon.curie": species_clause}
+
+        response = self.search_entities(entity_type, {"searchFilters": search_filters}, limit=limit, page=0)
+        hits: List[AutocompleteHit] = []
+        for item in response.results or []:
+            curie = _trimmed_str(item.get("curie"))
+            primary_ext = _trimmed_str(item.get("primaryExternalId"))
+            locator = primary_ext or curie
+            if not locator:
+                continue
+            item_obsolete = _is_obsolete_flag(item.get("obsolete"))
+            item_internal = _is_obsolete_flag(item.get("internal"))
+            if not include_obsolete and item_obsolete:
+                continue
+            if not include_internal and item_internal:
+                continue
+
+            taxon_obj = item.get("taxon")
+            taxon_curie = _trimmed_str(taxon_obj.get("curie")) if isinstance(taxon_obj, dict) else None
+            if allowed_taxa_lower and (taxon_curie is None or taxon_curie.casefold() not in allowed_taxa_lower):
+                continue
+
+            secondary = curie if curie and curie != locator else None
+
+            slot_obj = (
+                item.get("geneSymbol")
+                if entity_type == "gene"
+                else item.get("alleleSymbol")
+                if entity_type == "allele"
+                else item.get("agmFullName")
+            )
+            display_text: Optional[str] = None
+            format_text: Optional[str] = None
+            if isinstance(slot_obj, dict):
+                slot_visible = (
+                    (include_internal or not _is_obsolete_flag(slot_obj.get("internal")))
+                    and (include_obsolete or not _is_obsolete_flag(slot_obj.get("obsolete")))
+                )
+                if slot_visible:
+                    display_text = _trimmed_str(slot_obj.get("displayText"))
+                    format_text = _trimmed_str(slot_obj.get("formatText"))
+            label = display_text or format_text or _trimmed_str(item.get("name")) or locator
+
+            hits.append(
+                AutocompleteHit(
+                    locator=locator,
+                    secondary_locator=secondary,
+                    label=label,
+                    identifier=locator,
+                    entity_type=entity_type,
+                    taxon_curie=taxon_curie,
+                    details={
+                        "format_text": format_text,
+                        "obsolete": item_obsolete,
+                        "internal": item_internal,
+                    },
+                )
+            )
+        return _rerank_exact_autocomplete_hits(hits, cleaned)
+
+    def autocomplete_references(
+        self,
+        query: str,
+        *,
+        limit: int = 15,
+    ) -> List[AutocompleteHit]:
+        """Search A-Team ``literature-reference/document/search`` for reference autocomplete.
+
+        Uses exact ``.keyword`` identifier filters for AGRKB/PMID/DOI/MOD CURIEs
+        (normalizing bare numeric PMIDs to ``PMID:<digits>``) and title/citation search
+        for free-text queries. Drops hits whose only matching cross-reference is
+        explicitly marked obsolete when cross-reference obsolescence metadata is present.
+        """
+        cleaned = query.strip()
+        if not cleaned:
+            return []
+        if limit < 1:
+            raise AGRValidationError("limit must be >= 1")
+
+        normalized_id = f"PMID:{cleaned}" if _DIGITS_ONLY_RE.match(cleaned) else cleaned
+        is_identifier_query = bool(_REFERENCE_ID_RE.match(normalized_id))
+        is_xref_query = is_identifier_query and not bool(_AGRKB_PREFIX_RE.match(normalized_id))
+        if is_identifier_query:
+            search_filters: Dict[str, Any] = {
+                "curieFilter": {
+                    "curie.keyword": {"queryString": normalized_id, "tokenOperator": "AND"},
+                    "cross_references.curie.keyword": {"queryString": normalized_id, "tokenOperator": "AND"},
+                }
+            }
+        else:
+            search_filters = {
+                "queryFilter": _build_autocomplete_field_group(cleaned, LITERATURE_REFERENCE_AUTOCOMPLETE_FIELDS),
+            }
+
+        response = self.search_entities(
+            "literature-reference/document",
+            {"searchFilters": search_filters},
+            limit=limit,
+            page=0,
+        )
+        hits: List[AutocompleteHit] = []
+        needle_lower = normalized_id.casefold()
+        for item in response.results or []:
+            curie = _trimmed_str(item.get("curie"))
+            if not curie:
+                continue
+            title = _trimmed_str(item.get("title"))
+            short_citation = _trimmed_str(item.get("short_citation"))
+            citation = _trimmed_str(item.get("citation"))
+            label = title or short_citation or citation or curie
+
+            raw_xrefs = item.get("cross_references") or []
+            xrefs: List[str] = []
+            pmid: Optional[str] = None
+            has_active_xref_match = False
+            has_obsolete_xref_match = False
+            for xr in raw_xrefs:
+                if not isinstance(xr, dict):
+                    continue
+                xr_curie = _trimmed_str(xr.get("curie"))
+                if not xr_curie:
+                    continue
+                obsolete = _is_obsolete_flag(xr.get("is_obsolete"))
+                if xr_curie.casefold() == needle_lower:
+                    if obsolete:
+                        has_obsolete_xref_match = True
+                    else:
+                        has_active_xref_match = True
+                if obsolete:
+                    continue
+                xrefs.append(xr_curie)
+                if pmid is None and xr_curie.upper().startswith("PMID:"):
+                    pmid = xr_curie
+
+            if is_xref_query and has_obsolete_xref_match and not has_active_xref_match:
+                continue
+
+            hits.append(
+                AutocompleteHit(
+                    locator=curie,
+                    secondary_locator=pmid,
+                    label=label,
+                    identifier=pmid or curie,
+                    entity_type="literature_reference",
+                    details={
+                        "title": title,
+                        "short_citation": short_citation,
+                        "citation": citation,
+                        "cross_references": xrefs,
+                    },
+                )
+            )
+        return _rerank_exact_autocomplete_hits(hits, normalized_id)
