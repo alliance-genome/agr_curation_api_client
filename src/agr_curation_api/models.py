@@ -1,7 +1,7 @@
 """Data models for AGR Curation API Client."""
 
 import os
-from typing import Optional, Dict, Any, List, Union
+from typing import Optional, Dict, Any, List, Literal, Union
 from pydantic import BaseModel, Field, HttpUrl, field_validator, ConfigDict, model_validator
 from datetime import datetime, timedelta
 
@@ -13,18 +13,43 @@ class APIConfig(BaseModel):
         default_factory=lambda: HttpUrl(os.getenv("ATEAM_API_URL", "https://curation.alliancegenome.org/api")),
         description="Base URL for the A-Team Curation API",
     )
-    auth_token: Optional[str] = Field(None, description="Okta bearer token for authentication")
-    timeout: timedelta = Field(default=timedelta(seconds=30), description="Request timeout")
+    auth_token: Optional[str] = Field(
+        None,
+        repr=False,
+        description="Authentication token (Bearer JWT or A-Team APIToken)",
+    )
+    auth_mode: Literal["bearer", "api_token"] = Field(
+        "bearer",
+        description="Authorization scheme for REST requests: 'bearer' or 'api_token'",
+    )
+    timeout: timedelta = Field(default=timedelta(seconds=30), description="Read/request timeout")
+    connect_timeout: Optional[timedelta] = Field(
+        None,
+        description="Optional TCP/TLS connect timeout (defaults to timeout when unset)",
+    )
     max_retries: int = Field(3, ge=0, description="Maximum number of retry attempts")
     retry_delay: timedelta = Field(default=timedelta(seconds=1), description="Delay between retry attempts")
+    pool_connections: int = Field(10, ge=1, description="Maximum HTTP connection pools to cache")
+    pool_maxsize: int = Field(10, ge=1, description="Maximum connections kept open per HTTP pool")
     verify_ssl: bool = Field(True, description="Whether to verify SSL certificates")
-    headers: Dict[str, str] = Field(default_factory=dict, description="Additional headers to include in requests")
+    headers: Dict[str, str] = Field(
+        default_factory=dict,
+        repr=False,
+        description="Additional headers to include in requests",
+    )
 
     @field_validator("timeout", "retry_delay")
     def validate_timedelta(cls, v: timedelta) -> timedelta:
         """Ensure timedelta is positive."""
         if v.total_seconds() <= 0:
             raise ValueError("Timeout and retry_delay must be positive")
+        return v
+
+    @field_validator("connect_timeout")
+    def validate_connect_timeout(cls, v: Optional[timedelta]) -> Optional[timedelta]:
+        """Ensure optional connect_timeout is positive when supplied."""
+        if v is not None and v.total_seconds() <= 0:
+            raise ValueError("connect_timeout must be positive")
         return v
 
     class Config:
@@ -521,5 +546,62 @@ class DiseaseAnnotation(BaseModel):
     date_updated: Optional[datetime] = Field(None, description="Date annotation was last updated")
     obsolete: bool = Field(False, description="Whether annotation is obsolete")
     internal: bool = Field(False, description="Whether annotation is internal")
+
+    model_config = ConfigDict(extra="allow")
+
+
+class AutocompleteHit(BaseModel):
+    """Normalized autocomplete suggestion returned by A-Team OpenSearch endpoints."""
+
+    locator: str = Field(..., description="Primary canonical identifier (CURIE or MOD primaryExternalId)")
+    secondary_locator: Optional[str] = Field(
+        None,
+        description="Secondary stable identifier (e.g., Alliance AGRKB CURIE alongside MOD primaryExternalId)",
+    )
+    label: str = Field(..., description="Human-readable display name or canonical symbol (may contain <sup>/<i>)")
+    identifier: Optional[str] = Field(None, description="Identifier badge shown next to label")
+    entity_type: Optional[str] = Field(None, description="Source endpoint or entity class")
+    taxon_curie: Optional[str] = Field(None, description="Associated NCBITaxon CURIE when applicable")
+    namespace: Optional[str] = Field(None, description="Ontology namespace when applicable")
+    subsets: List[str] = Field(default_factory=list, description="Declared ontology subsets")
+    synonyms: List[str] = Field(default_factory=list, description="Known synonyms")
+    details: Dict[str, Any] = Field(default_factory=dict, description="Additional presentation metadata")
+
+    model_config = ConfigDict(extra="allow")
+
+
+class ExactOntologyTermRecord(BaseModel):
+    """Canonical ontology term record resolved by exact indexed CURIE lookup."""
+
+    id: int = Field(..., description="Internal ontologyterm primary key")
+    curie: str = Field(..., description="Canonical ontology term CURIE")
+    name: str = Field(..., description="Canonical term name")
+    ontology_type: str = Field(..., description="Ontology discriminator (e.g. DOTerm, GOTerm, ECOTerm)")
+    namespace: Optional[str] = Field(None, description="Ontology namespace")
+    abbreviation: Optional[str] = Field(None, description="Optional term abbreviation (e.g. ECO code)")
+    obsolete: bool = Field(False, description="Whether the term is obsolete")
+    internal: bool = Field(False, description="Whether the term is internal")
+    subsets: List[str] = Field(default_factory=list, description="Subset memberships from ontologyterm_subsets")
+
+    model_config = ConfigDict(extra="allow")
+
+
+class ExactEntityRecord(BaseModel):
+    """Canonical biological entity record resolved by exact indexed identifier lookup."""
+
+    id: int = Field(..., description="Internal biologicalentity primary key")
+    entity_type: Literal["gene", "allele", "agm"] = Field(..., description="Entity subtype")
+    curie: str = Field(..., description="Alliance AGRKB CURIE")
+    primary_external_id: Optional[str] = Field(None, description="MOD primary external ID")
+    mod_internal_id: Optional[str] = Field(None, description="MOD internal identifier")
+    symbol: Optional[str] = Field(
+        None,
+        description="Canonical display symbol (gene/allele) or full name (AGM)",
+    )
+    format_text: Optional[str] = Field(None, description="Raw slotannotation formattext")
+    taxon_curie: Optional[str] = Field(None, description="Associated NCBITaxon CURIE")
+    data_provider: Optional[str] = Field(None, description="Data provider abbreviation")
+    obsolete: bool = Field(False, description="Whether the entity is obsolete")
+    internal: bool = Field(False, description="Whether the entity is internal")
 
     model_config = ConfigDict(extra="allow")

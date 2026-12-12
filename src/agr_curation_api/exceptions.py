@@ -41,3 +41,15 @@ class AGRValidationError(AGRAPIError):
     """Raised when request validation fails."""
 
     pass
+
+
+class AGRRateLimitError(AGRAPIError):
+    """Raised when the upstream API rejects a request with HTTP 429."""
+
+    pass
+
+
+class AGRServiceUnavailableError(AGRAPIError):
+    """Raised when the upstream API is temporarily unavailable (502/503/504)."""
+
+    pass

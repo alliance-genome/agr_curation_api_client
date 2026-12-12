@@ -13,11 +13,16 @@ from .exceptions import (
     AGRAPIError,
     AGRAuthenticationError,
     AGRConnectionError,
+    AGRRateLimitError,
+    AGRServiceUnavailableError,
     AGRTimeoutError,
     AGRValidationError,
 )
 from .models import (
     APIConfig,
+    AutocompleteHit,
+    ExactEntityRecord,
+    ExactOntologyTermRecord,
     Gene,
     Species,
     NCBITaxonTerm,
@@ -42,20 +47,26 @@ from .graphql_methods import GraphQLMethods
 from .db_methods import (
     DatabaseMethods,
     DatabaseConfig,
+    LiteratureESConfig,
     GENE_SO_TERM_CURIE,
     GENE_LIKE_SO_TERM_CURIES,
 )
 
-__version__ = "0.17.0"
+__version__ = "0.18.0"
 __all__ = [
     "AGRCurationAPIClient",
     "DataSource",
     "AGRAPIError",
     "AGRAuthenticationError",
     "AGRConnectionError",
+    "AGRRateLimitError",
+    "AGRServiceUnavailableError",
     "AGRTimeoutError",
     "AGRValidationError",
     "APIConfig",
+    "AutocompleteHit",
+    "ExactEntityRecord",
+    "ExactOntologyTermRecord",
     "Gene",
     "Species",
     "NCBITaxonTerm",
@@ -76,6 +87,7 @@ __all__ = [
     "GraphQLMethods",
     "DatabaseMethods",
     "DatabaseConfig",
+    "LiteratureESConfig",
     "GENE_SO_TERM_CURIE",
     "GENE_LIKE_SO_TERM_CURIES",
 ]
